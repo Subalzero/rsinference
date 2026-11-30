@@ -694,17 +694,18 @@ void rs_inference_runner_destroy(RSInferenceRunner* runner)
     }
 }
 
-int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, RSInferError* error)
+int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, uint64_t* request_id, RSInferError* error)
 {
-    if (!runner || !input_tensors)
+    if (!runner || !input_tensors || !request_id)
     {
         if (error)
         {
             error->code = ERROR_CODE_INVALID_ARGUMENTS;
-            error->message = strdup("Runner or input tensors cannot be null");
+            error->message = strdup("Runner, input tensors and request id cannot be null");
         }
         return ERROR_CODE_INVALID_ARGUMENTS;
     }
+    *request_id = 0;
 
     try
     {
@@ -745,7 +746,7 @@ int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* inp
                 std::span<const unsigned char>(tensor->data->data, tensor->data->length)));
         }
 
-        tensorrtrunner->process(std::span<const rsinfer::TensorView>(inputs));
+        *request_id = tensorrtrunner->process(std::span<const rsinfer::TensorView>(inputs));
 
         return ERROR_CODE_SUCCESS;
     }
@@ -760,17 +761,18 @@ int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* inp
     }
 }
 
-int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, RSInferError* error)
+int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, uint64_t* request_id, RSInferError* error)
 {
-    if (!runner || !input_tensors)
+    if (!runner || !input_tensors || !request_id)
     {
         if (error)
         {
             error->code = ERROR_CODE_INVALID_ARGUMENTS;
-            error->message = strdup("Runner or input tensors cannot be null");
+            error->message = strdup("Runner, input tensors and request id cannot be null");
         }
         return ERROR_CODE_INVALID_ARGUMENTS;
     }
+    *request_id = 0;
 
     try
     {
@@ -811,7 +813,7 @@ int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArra
                 std::span<const unsigned char>(tensor->data->data, tensor->data->length)));
         }
 
-        tensorrtrunner->process_async(std::span<const rsinfer::TensorView>(inputs));
+        *request_id = tensorrtrunner->process_async(std::span<const rsinfer::TensorView>(inputs));
 
         return ERROR_CODE_SUCCESS;
     }
@@ -826,7 +828,7 @@ int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArra
     }
 }
 
-RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, RSInferError* error)
+RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, uint64_t request_id, RSInferError* error)
 {
     if (!runner)
     {
@@ -842,8 +844,17 @@ RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, R
     {
         auto tensorrtrunner = static_cast<rsinfer::TensorRTRunner*>(runner->runner);
         std::vector<rsinfer::Tensor> outputs;
-        tensorrtrunner->get(outputs);
+        tensorrtrunner->get(request_id, outputs);
         return make_tensor_array(outputs, error);
+    }
+    catch (const std::invalid_argument& e)
+    {
+        if (error)
+        {
+            error->code = ERROR_CODE_INVALID_ARGUMENTS;
+            error->message = strdup(("Failed to get inference results: " + std::string(e.what())).c_str());
+        }
+        return nullptr;
     }
     catch (const std::exception& e)
     {

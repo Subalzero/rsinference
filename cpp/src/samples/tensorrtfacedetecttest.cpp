@@ -320,10 +320,10 @@ int main(int argc, char** argv)
 			std::vector<rsinfer::Tensor> inputs;
 			inputs.push_back(std::move(input));
 
-			runner.process(inputs);
+			const uint64_t request_id = runner.process(inputs);
 
 			std::vector<rsinfer::Tensor> outputs;
-			runner.get(outputs);
+			runner.get(request_id, outputs);
 
 			const std::vector<Detection> detections = postprocess(outputs, frame.size(), score_threshold, 0.5F);
 
