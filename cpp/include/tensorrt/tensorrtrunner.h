@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common/orderedcompletions.h"
+#include "common/requestcompletions.h"
 #include "common/tensor.h"
 
 #include "argsParser.h"
@@ -125,18 +125,22 @@ namespace rsinfer
 
         bool build(const std::function<bool(IOptimizationProfile*)>& optimization = {});
 
-        void process(std::span<const TensorView> input_tensors);
-        void process(const std::vector<Tensor>& input_tensors);
+        //! Runs inference and waits for it. Returns the request id that get()
+        //! takes to return the outputs.
+        uint64_t process(std::span<const TensorView> input_tensors);
+        uint64_t process(const std::vector<Tensor>& input_tensors);
 
         //! Validates the inputs, copies them into an execution slot's pinned
         //! buffers and queues the work on the slot's stream before returning.
-        //! Waits for a free slot when all n_contexts slots are busy.
-        void process_async(std::span<const TensorView> input_tensors);
-        void process_async(const std::vector<Tensor>& input_tensors);
+        //! Waits for a free slot when all n_contexts slots are busy. Returns the
+        //! request id that get() takes to return the outputs.
+        uint64_t process_async(std::span<const TensorView> input_tensors);
+        uint64_t process_async(const std::vector<Tensor>& input_tensors);
 
-        //! Returns the results of the oldest request not yet fetched, in the
-        //! order process/process_async were called (waiting for it if needed).
-        void get(std::vector<Tensor>& result);
+        //! Returns the results of request `id`, waiting for it if it is still
+        //! running. Each request's results are returned once. Throws
+        //! std::invalid_argument for an id that is unknown or already fetched.
+        void get(uint64_t id, std::vector<Tensor>& result);
 
         std::vector<int> get_input_shape(uint32_t index) const;
         std::vector<int> get_output_shape(uint32_t index) const;
@@ -202,7 +206,7 @@ namespace rsinfer
             bool graph_unsupported{ false };
             //! Captures that failed for reasons that may pass (e.g. out of memory).
             uint32_t transient_capture_failures{ 0 };
-            //! Completion ticket of the async request running on this slot.
+            //! Request id (completion ticket) of the async request running on this slot.
             uint64_t ticket{ 0 };
         };
 
@@ -215,7 +219,7 @@ namespace rsinfer
         std::mutex _idle_slots_mut;
         std::condition_variable _idle_slots_cond;
 
-        using Completions = OrderedCompletions<std::vector<Tensor>>;
+        using Completions = RequestCompletions<std::vector<Tensor>>;
         using Completion = Completions::Completion;
         Completions _completions; //!< Guarded by _completions_mut.
         std::mutex _completions_mut;

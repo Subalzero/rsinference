@@ -260,18 +260,19 @@ TEST(RunnerCreate, NullModelPathWithoutErrorPointerStillReturnsNull)
 TEST(RunnerEntryPoints, NullRunnerIsRejected)
 {
     RSInferError error{};
+    uint64_t request_id = 0;
 
-    EXPECT_EQ(rs_inference_runner_infer(nullptr, nullptr, &error), kInvalidArguments);
+    EXPECT_EQ(rs_inference_runner_infer(nullptr, nullptr, &request_id, &error), kInvalidArguments);
     EXPECT_EQ(error.code, kInvalidArguments);
     rs_infer_error_cleanmsg(&error);
 
     error = RSInferError{};
-    EXPECT_EQ(rs_inference_runner_infer_async(nullptr, nullptr, &error), kInvalidArguments);
+    EXPECT_EQ(rs_inference_runner_infer_async(nullptr, nullptr, &request_id, &error), kInvalidArguments);
     EXPECT_EQ(error.code, kInvalidArguments);
     rs_infer_error_cleanmsg(&error);
 
     error = RSInferError{};
-    EXPECT_EQ(rs_inference_runner_get_results(nullptr, &error), nullptr);
+    EXPECT_EQ(rs_inference_runner_get_results(nullptr, 1, &error), nullptr);
     EXPECT_EQ(error.code, kInvalidArguments);
     rs_infer_error_cleanmsg(&error);
 

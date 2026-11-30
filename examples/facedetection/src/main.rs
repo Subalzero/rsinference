@@ -116,8 +116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             data: input_data,
         };
 
-        instance.infer(&[input])?;
-        let outputs = instance.get_results()?;
+        let request = instance.infer(&[input])?;
+        let outputs = instance.get_results(request)?;
         let detections = postprocess(&outputs, mirrored.cols(), mirrored.rows(), score_threshold)?;
 
         let elapsed = started.elapsed().as_secs_f64();

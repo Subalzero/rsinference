@@ -322,7 +322,7 @@ namespace rsinfer
         if (_params.modelXmlPath.empty())
             throw std::runtime_error("OpenVINO runner is not initialized");
         ++_active_calls;
-        // The ticket fixes this request's place in get()'s order.
+        // The ticket is the request id get() looks the outputs up by.
         return _completions.reserve();
     }
 
@@ -483,13 +483,13 @@ namespace rsinfer
         return views;
     }
 
-    void OpenVINORunner::process(const std::vector<rsinfer::Tensor>& input_tensors)
+    uint64_t OpenVINORunner::process(const std::vector<rsinfer::Tensor>& input_tensors)
     {
         const auto views = views_of(input_tensors);
-        process(std::span<const OpenVINOInputView>(views));
+        return process(std::span<const OpenVINOInputView>(views));
     }
 
-    void OpenVINORunner::process(std::span<const OpenVINOInputView> input_tensors)
+    uint64_t OpenVINORunner::process(std::span<const OpenVINOInputView> input_tensors)
     {
         const uint64_t ticket = begin_request();
         Slot* slot = nullptr;
@@ -498,7 +498,6 @@ namespace rsinfer
             slot = acquire_slot();
             bind_inputs(*slot, input_tensors, /*borrow=*/true);
             slot->request.infer();
-            // Queue the result before freeing the request, as the async path does.
             complete_request(ticket, collect_outputs(*slot));
             return_slot(slot);
         }
@@ -506,21 +505,22 @@ namespace rsinfer
         {
             if (slot)
                 return_slot(slot);
-            // The error goes to this caller; get() skips the ticket.
+            // The error goes to this caller, which never sees the id.
             cancel_request(ticket);
             finish_request();
             throw;
         }
         finish_request();
+        return ticket;
     }
 
-    void OpenVINORunner::process_async(const std::vector<rsinfer::Tensor>& input_tensors)
+    uint64_t OpenVINORunner::process_async(const std::vector<rsinfer::Tensor>& input_tensors)
     {
         const auto views = views_of(input_tensors);
-        process_async(std::span<const OpenVINOInputView>(views));
+        return process_async(std::span<const OpenVINOInputView>(views));
     }
 
-    void OpenVINORunner::process_async(std::span<const OpenVINOInputView> input_tensors)
+    uint64_t OpenVINORunner::process_async(std::span<const OpenVINOInputView> input_tensors)
     {
         const uint64_t ticket = begin_request();
         Slot* slot = nullptr;
@@ -545,6 +545,7 @@ namespace rsinfer
             finish_request();
             throw;
         }
+        return ticket;
     }
 
     void OpenVINORunner::on_async_complete(Slot& slot, std::exception_ptr error) noexcept
@@ -570,21 +571,21 @@ namespace rsinfer
             completion = std::string("OpenVINO asynchronous inference failed");
         }
 
-        // Queue the result before freeing the request (the ticket must be read
-        // before another request can take the slot).
+        // The ticket must be read before another request can take the slot.
         complete_request(slot.ticket, std::move(completion));
         return_slot(&slot);
         finish_request();
     }
 
-    void OpenVINORunner::get(std::vector<rsinfer::Tensor>& output_tensors)
+    void OpenVINORunner::get(uint64_t id, std::vector<rsinfer::Tensor>& output_tensors)
     {
         std::unique_lock<std::mutex> lock(_completions_mut);
-        _completions_cond.wait(lock, [this]() { return _completions.ready(); });
-        std::optional<Completion> completion = _completions.take();
+        _completions_cond.wait(lock, [&]() { return _completions.state(id) != Completions::State::Pending; });
+        std::optional<Completion> completion = _completions.take(id);
         lock.unlock();
         if (!completion)
-            throw std::runtime_error("No inference request is pending");
+            throw std::invalid_argument("No inference request with id " + std::to_string(id)
+                + " is waiting for its results (unknown id, or its results were already fetched)");
         if (const auto* error = std::get_if<std::string>(&*completion))
             throw std::runtime_error(*error);
         output_tensors = std::move(std::get<std::vector<rsinfer::Tensor>>(*completion));

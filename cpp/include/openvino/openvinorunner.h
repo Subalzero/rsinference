@@ -1,7 +1,7 @@
 #ifndef OPENVINO_RUNNER_H
 #define OPENVINO_RUNNER_H
 
-#include "common/orderedcompletions.h"
+#include "common/requestcompletions.h"
 #include "common/tensor.h"
 
 #include <condition_variable>
@@ -98,15 +98,20 @@ namespace rsinfer
         OpenVINORunnerParams get_config() const;
 
         //! Runs inference on the caller's buffers (no input copy) and waits for it.
-        void process(std::span<const OpenVINOInputView> input_tensors);
-        void process(const std::vector<rsinfer::Tensor>& input_tensors);
+        //! Returns the request id that get() takes to return the outputs.
+        uint64_t process(std::span<const OpenVINOInputView> input_tensors);
+        uint64_t process(const std::vector<rsinfer::Tensor>& input_tensors);
         //! Validates the inputs, copies them into a free infer request's own
         //! buffers and starts it with start_async before returning. Waits for a
-        //! free request when all of them are busy.
-        void process_async(std::span<const OpenVINOInputView> input_tensors);
-        void process_async(const std::vector<rsinfer::Tensor>& input_tensors);
+        //! free request when all of them are busy. Returns the request id that
+        //! get() takes to return the outputs.
+        uint64_t process_async(std::span<const OpenVINOInputView> input_tensors);
+        uint64_t process_async(const std::vector<rsinfer::Tensor>& input_tensors);
 
-        void get(std::vector<rsinfer::Tensor>& output_tensors);
+        //! Returns the results of request `id`, waiting for it if it is still
+        //! running. Each request's results are returned once. Throws
+        //! std::invalid_argument for an id that is unknown or already fetched.
+        void get(uint64_t id, std::vector<rsinfer::Tensor>& output_tensors);
 
         static std::vector<std::string> get_available_devices();
         static std::string get_device_name(const std::string& device);
@@ -118,7 +123,7 @@ namespace rsinfer
         // joins their worker threads, which deadlocks on Windows.
         static ov::Core& core();
 
-        using Completions = OrderedCompletions<std::vector<rsinfer::Tensor>>;
+        using Completions = RequestCompletions<std::vector<rsinfer::Tensor>>;
         using Completion = Completions::Completion;
 
         //! One infer request plus the input buffers it owns for async runs.
@@ -128,7 +133,7 @@ namespace rsinfer
             ov::InferRequest request;
             //! Per model input; reused while the shape and type stay the same.
             std::vector<ov::Tensor> owned_inputs;
-            //! Ticket of the running async request. The completion callback only
+            //! Request id (ticket) of the running async request. The completion callback only
             //! acts while `async_pending` is set, so a callback raised by a
             //! synchronous infer() (if the plugin does that) is ignored.
             uint64_t ticket{ 0 };
@@ -137,7 +142,7 @@ namespace rsinfer
             bool started_async{ false };
         };
 
-        //! Takes the request's completion ticket and counts it as an active call.
+        //! Takes the request's id (completion ticket) and counts it as an active call.
         uint64_t begin_request();
         void finish_request() noexcept;
         void complete_request(uint64_t ticket, Completion completion) noexcept;
@@ -159,7 +164,7 @@ namespace rsinfer
         std::vector<std::unique_ptr<Slot>> _slots;
         std::queue<Slot*> _idle_slots;
 
-        Completions _completions; //!< Results in submission order; guarded by _completions_mut.
+        Completions _completions; //!< Results by request id; guarded by _completions_mut.
 
         std::mutex _idle_slots_mut;
         std::condition_variable _idle_slots_cond;
