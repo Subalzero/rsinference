@@ -1,11 +1,12 @@
 //! Engine handling shared by all backends.
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 use std::ffi::{CStr, CString, c_int, c_longlong};
 use std::hash::Hash;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::Arc;
 
 use crate::dll::take_error;
 use crate::error::{DataResult, EngineError, EngineResult, InferError, InferResult};
@@ -68,45 +69,60 @@ impl std::fmt::Display for EngineType {
 #[derive(Debug)]
 pub struct Engine {
     engine_type: EngineType,
-    /// Must outlive every call made through it, including `runner`.
-    bridge: Bridge,
+    bridge: Arc<Bridge>,
 }
 
 #[derive(Debug)]
-pub struct InferInstance<'a> {
+pub struct InferInstance {
     runner: *mut RSInferenceRunner,
-    engine: &'a Engine,
+    bridge: Arc<Bridge>,
     model_path: PathBuf,
-    /// A built runner's inputs and outputs never change, so each list is
-    /// fetched from the bridge once, on first use.
-    inputs: OnceCell<Vec<TensorInfo>>,
-    outputs: OnceCell<Vec<TensorInfo>>,
+    engine_type: EngineType,
+    inputs: OnceLock<Vec<TensorInfo>>,
+    outputs: OnceLock<Vec<TensorInfo>>,
 }
 
 // Identity is the runner pointer only. Deriving would require Bridge: PartialEq/Eq.
-impl PartialEq for InferInstance<'_> {
+impl PartialEq for InferInstance {
     fn eq(&self, other: &Self) -> bool {
         self.runner == other.runner
     }
 }
-impl Eq for InferInstance<'_> {}
+impl Eq for InferInstance {}
 
-impl Hash for InferInstance<'_> {
+impl Hash for InferInstance {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (self.runner as usize).hash(state);
     }
 }
 
-impl Drop for InferInstance<'_> {
+impl Drop for InferInstance {
     fn drop(&mut self) {
         if !self.runner.is_null() {
             // `drop` runs before the fields are dropped, so `bridge` is still
             // loaded and `runner_destroy` is still callable.
-            unsafe { (self.engine.bridge.runner_destroy)(self.runner) };
+            unsafe { (self.bridge.runner_destroy)(self.runner) };
             self.runner = ptr::null_mut();
         }
     }
 }
+
+// SAFETY: `InferInstance` only stops being auto `Send + Sync` because of the
+// raw `runner` pointer. That is sound to share and move across threads because:
+// - The bridge ABI (`rsinference.h`) requires every `rs_inference_runner_*`
+//   function to be thread-safe and callable concurrently on one runner, and
+//   no runner is tied to the thread that created it.
+// - `runner` is owned by this instance alone: it is never handed out, and it is
+//   destroyed exactly once, in `Drop`, which takes `&mut self`, so no other call
+//   can be in flight at that point.
+// - `bridge` is an `Arc`, so the DLL stays loaded until the last instance drops.
+// - All other Rust-side state is `Sync` (`OnceLock`, `PathBuf`, `Arc<Bridge>`).
+//
+// Thread safety here is memory safety only: results are one FIFO per runner,
+// so concurrent `infer` + `get_results` pairs from different threads can
+// receive each other's outputs.
+unsafe impl Send for InferInstance {}
+unsafe impl Sync for InferInstance {}
 
 /// C views of caller-owned input tensors, valid for one infer call.
 ///
@@ -181,7 +197,7 @@ impl<'t> BorrowedInputs<'t> {
     }
 }
 
-impl InferInstance<'_> {
+impl InferInstance {
     /// Name, shape and data type of every model input, in model order.
     /// Dynamic dimensions are `-1`; an empty shape means even the rank is unknown.
     pub fn inputs_info(&self) -> InferResult<Vec<TensorInfo>> {
@@ -195,18 +211,18 @@ impl InferInstance<'_> {
     }
 
     fn cached_inputs(&self) -> InferResult<&[TensorInfo]> {
-        self.cached(&self.inputs, self.engine.bridge.runner_get_input_tensors_info, "runner_get_input_tensors_info")
+        self.cached(&self.inputs, self.bridge.runner_get_input_tensors_info, "runner_get_input_tensors_info")
     }
 
     fn cached_outputs(&self) -> InferResult<&[TensorInfo]> {
-        self.cached(&self.outputs, self.engine.bridge.runner_get_output_tensors_info, "runner_get_output_tensors_info")
+        self.cached(&self.outputs, self.bridge.runner_get_output_tensors_info, "runner_get_output_tensors_info")
     }
 
     /// Returns `cell`'s list, fetching it through `fetch` the first time.
     /// A failed fetch is not cached, so a later call retries.
     fn cached<'s>(
         &self,
-        cell: &'s OnceCell<Vec<TensorInfo>>,
+        cell: &'s OnceLock<Vec<TensorInfo>>,
         fetch: crate::dll::FnRunnerGetTensorsInfo,
         call: &str,
     ) -> InferResult<&'s [TensorInfo]> {
@@ -228,16 +244,16 @@ impl InferInstance<'_> {
     /// it can be passed back to create an equivalent instance.
     pub fn json_config(&self) -> InferResult<String> {
         let mut err = RSInferError::default();
-        let ptr = unsafe { (self.engine.bridge.runner_get_json_config)(self.runner, &mut err) };
+        let ptr = unsafe { (self.bridge.runner_get_json_config)(self.runner, &mut err) };
         if ptr.is_null() {
-            return Err(take_error(&mut err, &self.engine.bridge).unwrap_or(InferError::Backend {
+            return Err(take_error(&mut err, &self.bridge).unwrap_or(InferError::Backend {
                 message: "runner_get_json_config returned null".to_string(),
             }));
         }
         let config = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
         // The bridge allocated this; free it with the bridge's C runtime.
-        unsafe { (self.engine.bridge.string_free)(ptr) };
-        if let Some(error) = take_error(&mut err, &self.engine.bridge) {
+        unsafe { (self.bridge.string_free)(ptr) };
+        if let Some(error) = take_error(&mut err, &self.bridge) {
             return Err(error);
         }
         Ok(config)
@@ -281,7 +297,7 @@ impl InferInstance<'_> {
         err: &mut RSInferError,
         call: &str,
     ) -> InferResult<Vec<Tensor>> {
-        let bridge = &self.engine.bridge;
+        let bridge = &self.bridge;
         if ptr.is_null() {
             return Err(take_error(err, bridge).unwrap_or(InferError::Backend {
                 message: format!("{call} returned null"),
@@ -304,7 +320,7 @@ impl InferInstance<'_> {
     /// The bridge reads the input data in place for the duration of the call;
     /// nothing is copied on the Rust side.
     pub fn infer(&self, inputs: &[Tensor]) -> InferResult<()> {
-        let infer = self.engine.bridge.runner_infer;
+        let infer = self.bridge.runner_infer;
         self.call_infer(inputs, "runner_infer", |array, err| unsafe { infer(self.runner, array, err) })
     }
 
@@ -312,7 +328,7 @@ impl InferInstance<'_> {
     /// inputs. Fetch the outputs with [`get_results`](Self::get_results); see
     /// there for the order they come back in.
     pub fn infer_async(&self, inputs: &[Tensor]) -> InferResult<()> {
-        let infer_async = self.engine.bridge.runner_infer_async;
+        let infer_async = self.bridge.runner_infer_async;
         self.call_infer(inputs, "runner_infer_async", |array, err| unsafe { infer_async(self.runner, array, err) })
     }
 
@@ -326,7 +342,7 @@ impl InferInstance<'_> {
         let mut err = RSInferError::default();
         let ret = call(borrowed.as_mut_ptr(), &mut err);
         if ret != 0 || err.code != 0 || !err.message.is_null() {
-            return Err(take_error(&mut err, &self.engine.bridge).unwrap_or(InferError::Backend {
+            return Err(take_error(&mut err, &self.bridge).unwrap_or(InferError::Backend {
                 message: format!("{name} returned an error"),
             }));
         }
@@ -348,7 +364,7 @@ impl InferInstance<'_> {
     /// Returns an error when no request is waiting to be fetched.
     pub fn get_results(&self) -> InferResult<Vec<Tensor>> {
         let mut err = RSInferError::default();
-        let ptr = unsafe { (self.engine.bridge.runner_get_results)(self.runner, &mut err) };
+        let ptr = unsafe { (self.bridge.runner_get_results)(self.runner, &mut err) };
         self.take_tensor_array(ptr, &mut err, "runner_get_results")
     }
 
@@ -369,7 +385,7 @@ impl InferInstance<'_> {
 
     /// Backend that runs the model.
     pub fn engine_type(&self) -> EngineType {
-        self.engine.engine_type
+        self.engine_type
     }
 
 }
@@ -409,11 +425,11 @@ impl Engine {
 
         Ok(Self {
             engine_type,
-            bridge,
+            bridge: Arc::new(bridge)
         })
     }
 
-    pub fn create_infer_instance(&self, model_path: &PathBuf, json_config: Option<&str>) -> EngineResult<InferInstance<'_>> {
+    pub fn create_infer_instance(&self, model_path: &PathBuf, json_config: Option<&str>) -> EngineResult<InferInstance> {
 
         let metadata = std::fs::metadata(&model_path).map_err(|source| EngineError::Load {
             path: model_path.display().to_string(),
@@ -476,11 +492,12 @@ impl Engine {
 
 
         Ok(InferInstance {
-            runner: runner,
-            engine: self,
+            runner,
+            bridge: Arc::clone(&self.bridge),
+            engine_type: self.engine_type,
             model_path: model_path.clone(),
-            inputs: OnceCell::new(),
-            outputs: OnceCell::new(),
+            inputs: OnceLock::new(),
+            outputs: OnceLock::new(),
         })
     }
 
@@ -489,11 +506,26 @@ impl Engine {
         self.engine_type
     }
 
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
+    /// Number of [`InferInstance`]s still holding this engine's bridge.
+    ///
+    /// Instances keep the bridge loaded even after the `Engine` is dropped.
+    /// With several threads this is only a snapshot: instances may be created
+    /// or dropped right after it is read, so use it for diagnostics, not to
+    /// decide whether [`unload`](Self::unload) will succeed.
+    pub fn instance_count(&self) -> usize {
+        // Minus the engine's own handle.
+        Arc::strong_count(&self.bridge) - 1
     }
+
+    pub fn unload(self) -> EngineResult<()> {
+        match Arc::try_unwrap(self.bridge) {
+            Ok(bridge) => bridge.unload(),
+            Err(_) => Err(EngineError::Engine {
+                message: "cannot unload: infer instances are still alive".into(),
+            }),
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -699,7 +731,7 @@ mod tests {
     }
 
     /// Checks `inputs_info`/`outputs_info` against the sample model.
-    fn assert_sample_info(instance: &InferInstance<'_>) {
+    fn assert_sample_info(instance: &InferInstance) {
         assert_eq!(instance.inputs_info().unwrap(), vec![TensorInfo {
             name: "input".to_string(),
             shape: vec![1, 3, 480, 640],
@@ -814,6 +846,42 @@ mod tests {
             let Some(engine) = openvino_engine() else { return };
             let instance = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
             assert!(instance.get_results().is_err());
+        }
+    }
+
+    hardware_test! {
+        // Instances own a handle to the bridge, so they keep working after the
+        // engine is gone, and the bridge is released only with the last one.
+        fn instance_outlives_engine() {
+            let Some(engine) = openvino_engine() else { return };
+            assert_eq!(engine.instance_count(), 0);
+
+            let instance = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
+            let second = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
+            assert_eq!(engine.instance_count(), 2);
+            drop(second);
+            assert_eq!(engine.instance_count(), 1);
+
+            let bridge = Arc::downgrade(&engine.bridge);
+            // `unload` consumes the engine even when it refuses to unload.
+            assert!(matches!(engine.unload(), Err(EngineError::Engine { .. })));
+            assert!(bridge.upgrade().is_some(), "the instance must keep the bridge loaded");
+
+            instance.infer(&[sample_input()]).unwrap();
+            assert_sample_outputs(&instance.get_results().unwrap());
+
+            drop(instance);
+            assert!(bridge.upgrade().is_none(), "the last instance must release the bridge");
+        }
+    }
+
+    hardware_test! {
+        fn unload_succeeds_once_instances_are_dropped() {
+            let Some(engine) = openvino_engine() else { return };
+            let instance = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
+            drop(instance);
+            assert_eq!(engine.instance_count(), 0);
+            engine.unload().unwrap();
         }
     }
 
