@@ -706,8 +706,8 @@ namespace rsinfer
 			}
 			catch (...)
 			{
-				// Out of memory storing the result: report it as an error rather
-				// than leaving get() waiting for this ticket forever.
+				// Could not store the result: drop the request rather than
+				// leaving get() waiting for this id forever.
 				_completions.cancel(ticket);
 				sample::gLogError << "Could not store an inference result" << std::endl;
 			}
@@ -733,15 +733,15 @@ namespace rsinfer
 		return views;
 	}
 
-	void TensorRTRunner::process(const std::vector<Tensor>& input_tensors)
+	uint64_t TensorRTRunner::process(const std::vector<Tensor>& input_tensors)
 	{
 		const auto views = views_of(input_tensors);
-		process(std::span<const TensorView>(views));
+		return process(std::span<const TensorView>(views));
 	}
 
-	void TensorRTRunner::process(std::span<const TensorView> input_tensors)
+	uint64_t TensorRTRunner::process(std::span<const TensorView> input_tensors)
 	{
-		// The ticket fixes this request's place in get()'s order.
+		// The ticket is the request id get() looks the outputs up by.
 		const uint64_t ticket = reserve_ticket();
 		try
 		{
@@ -758,26 +758,25 @@ namespace rsinfer
 				return_slot(slot);
 				throw;
 			}
-			// Queue the result before freeing the slot, so a later request on
-			// this slot can never be ordered ahead of it.
 			complete_ticket(ticket, std::move(*outputs));
 			return_slot(slot);
 		}
 		catch (...)
 		{
-			// The error goes to this caller; get() skips the ticket.
+			// The error goes to this caller, which never sees the id.
 			cancel_ticket(ticket);
 			throw;
 		}
+		return ticket;
 	}
 
-	void TensorRTRunner::process_async(const std::vector<Tensor>& input_tensors)
+	uint64_t TensorRTRunner::process_async(const std::vector<Tensor>& input_tensors)
 	{
 		const auto views = views_of(input_tensors);
-		process_async(std::span<const TensorView>(views));
+		return process_async(std::span<const TensorView>(views));
 	}
 
-	void TensorRTRunner::process_async(std::span<const TensorView> input_tensors)
+	uint64_t TensorRTRunner::process_async(std::span<const TensorView> input_tensors)
 	{
 		const uint64_t ticket = reserve_ticket();
 		Slot* slot = nullptr;
@@ -805,6 +804,7 @@ namespace rsinfer
 			// Could not register the callback: finish the request here instead.
 			on_stream_complete(slot->stream, cudaStreamSynchronize(slot->stream), slot);
 		}
+		return ticket;
 	}
 
 	void CUDART_CB TensorRTRunner::on_stream_complete(cudaStream_t, cudaError_t status, void* user_data)
@@ -829,8 +829,8 @@ namespace rsinfer
 			}
 		}
 
-		// Queue the result before freeing the slot (see process()). The slot's
-		// ticket must be read before return_slot hands it to another request.
+		// The slot's ticket must be read before return_slot hands the slot to
+		// another request.
 		self->complete_ticket(slot->ticket, std::move(completion));
 		self->return_slot(slot);
 
@@ -839,14 +839,16 @@ namespace rsinfer
 		self->_inflight_cond.notify_all();
 	}
 
-	void TensorRTRunner::get(std::vector<Tensor>& result)
+	void TensorRTRunner::get(uint64_t id, std::vector<Tensor>& result)
 	{
 		std::unique_lock<std::mutex> completions_lock(_completions_mut);
-		_completions_cond.wait(completions_lock, [&]() { return _completions.ready(); });
-		std::optional<Completion> completion = _completions.take();
+		_completions_cond.wait(completions_lock,
+			[&]() { return _completions.state(id) != Completions::State::Pending; });
+		std::optional<Completion> completion = _completions.take(id);
 		completions_lock.unlock();
 		if (!completion)
-			throw std::runtime_error("No inference request is pending");
+			throw std::invalid_argument("No inference request with id " + std::to_string(id)
+				+ " is waiting for its results (unknown id, or its results were already fetched)");
 
 		if (auto* error = std::get_if<std::string>(&*completion))
 			throw std::runtime_error(*error);

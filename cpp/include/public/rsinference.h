@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef _WIN32
     #if defined(INFERTENSORRT_STATIC) || defined(INFEROPENVINO_STATIC)
@@ -20,7 +21,7 @@ extern "C" {
 #endif
 
 // Increment when a change alters public struct layout or function contracts.
-#define RSINFERENCE_ABI_VERSION 3u
+#define RSINFERENCE_ABI_VERSION 4u
 BACKEND_EXPORT unsigned int rs_inference_abi_version(void);
 
 // Array helpers below: a zero-length array is valid and has data == NULL (and
@@ -166,9 +167,12 @@ BACKEND_EXPORT RSInferenceRunner* rs_inference_runner_create(const char* model_p
  */
 BACKEND_EXPORT void rs_inference_runner_destroy(RSInferenceRunner* runner);
 /**
- * Performs inference using the provided RSInferenceRunner instance and input tensors.
+ * Performs inference using the provided RSInferenceRunner instance and input tensors, and waits for it.
  * @param runner: Pointer to the RSInferenceRunner instance to be used for inference.
  * @param input_tensors: Pointer to an RSInferTensorArray containing the input tensors for inference.
+ * @param request_id: Out parameter, must not be NULL. On success it receives the id of this request, which
+ * rs_inference_runner_get_results takes to return this request's outputs. It is set to 0 on failure; 0 never
+ * names a request.
  * @param error: Pointer to an RSInferError structure to capture any errors during inference.
  * @return An integer status code indicating the success or failure of the inference operation.
  * 
@@ -187,11 +191,14 @@ BACKEND_EXPORT void rs_inference_runner_destroy(RSInferenceRunner* runner);
  * If you need to return an error message, populate the RSInferError structure pointed to by the error parameter, 
  * but do not free it. The Rust side will handle the memory management of the error structure.
  */
-BACKEND_EXPORT int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, RSInferError* error);
+BACKEND_EXPORT int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, uint64_t* request_id, RSInferError* error);
 /**
  * Performs asynchronous inference using the provided RSInferenceRunner instance and input tensors.
  * @param runner: Pointer to the RSInferenceRunner instance to be used for inference.
- * @param input_tensors: Pointer to an RSInferTensorArray containing the input tensors for
+ * @param input_tensors: Pointer to an RSInferTensorArray containing the input tensors for inference.
+ * @param request_id: Out parameter, must not be NULL. On success it receives the id of this request, which
+ * rs_inference_runner_get_results takes to wait for and return this request's outputs. It is set to 0 on
+ * failure; 0 never names a request.
  * @param error: Pointer to an RSInferError structure to capture any errors during inference.
  * @return An integer status code indicating the success or failure of the asynchronous inference operation.
  * 
@@ -209,10 +216,17 @@ BACKEND_EXPORT int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferT
  * If you need to return an error message, populate the RSInferError structure pointed to by the error parameter, 
  * but do not free it. The Rust side will handle the memory management of the error structure.
  */
-BACKEND_EXPORT int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, RSInferError* error);
+BACKEND_EXPORT int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, uint64_t* request_id, RSInferError* error);
 /**
- * Retrieves the inference results from the provided RSInferenceRunner instance.
+ * Retrieves the results of one inference request from the provided RSInferenceRunner instance.
  * @param runner: Pointer to the RSInferenceRunner instance from which to retrieve results.
+ * @param request_id: Id returned by rs_inference_runner_infer or rs_inference_runner_infer_async on this runner.
+ * Waits for that request to finish if it is still running. Each request's results are returned once: a second
+ * call with the same id, or an id this runner never returned, fails as an invalid argument.
+ * Results may be retrieved in any order and from any thread, independently of other requests.
+ * A request that failed while running asynchronously is reported here, as the error for its id.
+ * Results that are never retrieved stay stored until the runner is destroyed.
+ * @param error: Pointer to an RSInferError structure to capture any errors during retrieval.
  * @return Pointer to an RSInferTensorArray containing the inference results, or nullptr if retrieval fails.
  * 
  * @attention THIS FUNCTION MUST BE THREAD-SAFE: It may be called from multiple threads concurrently, so ensure that your implementation is safe for concurrent execution.
@@ -224,7 +238,7 @@ BACKEND_EXPORT int rs_inference_runner_infer_async(RSInferenceRunner* runner, RS
  * If you encounter an error while retrieving results, you can populate the RSInferError structure pointed to by the error parameter,
  * but do not free it. The Rust side will handle the memory management of the error structure.
  */
-BACKEND_EXPORT RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, RSInferError* error);
+BACKEND_EXPORT RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, uint64_t request_id, RSInferError* error);
 /**
  * Retrieves the input tensor information from the provided RSInferenceRunner instance.
  * @param runner: Pointer to the RSInferenceRunner instance from which to retrieve input tensor information

@@ -196,6 +196,21 @@ and dtype of every model input/output as `TensorInfo`), `tensor_dtype`,
 that preprocesses images and consumes inference results, see
 [`examples/facedetection`](examples/facedetection/README.md).
 
+`infer` and `infer_async` return a `RequestId`; pass it to `get_results` to get
+that request's outputs:
+
+```rust
+let first = runner.infer_async(&inputs_a)?;
+let second = runner.infer_async(&inputs_b)?;
+let outputs_b = runner.get_results(second)?; // any order
+let outputs_a = runner.get_results(first)?;
+```
+
+Each id returns its own request's outputs exactly once, so one `InferInstance`
+can be shared between threads (it is `Send + Sync`; wrap it in an `Arc`) and
+every thread still gets its own results. Results that are never fetched stay in
+memory until the instance is dropped.
+
 Tensor shapes use signed `i64` dimensions so dynamic or unresolved dimensions
 reported by a backend (such as `-1`) are preserved.
 
@@ -206,7 +221,7 @@ to the current executable, then asks the platform loader to resolve the bare
 library name (typically through `PATH`). You can also load a library by path
 with `Bridge::load(path)` or by name with `Bridge::load_backend(name)`.
 The public header `cpp/include/public/rsinference.h` is C-compatible and exports
-`rs_inference_abi_version()`. The Rust loader checks ABI version 3 before
+`rs_inference_abi_version()`. The Rust loader checks ABI version 4 before
 resolving the remaining bridge functions.
 
 TensorRT's and OpenVINO's own DLLs/shared libraries must also be discoverable

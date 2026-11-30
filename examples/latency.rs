@@ -80,8 +80,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     for _ in 0..warmup {
-        runner.infer(&inputs)?;
-        runner.get_results()?;
+        let id = runner.infer(&inputs)?;
+        runner.get_results(id)?;
     }
 
     let mut round_trip = Vec::with_capacity(iterations);
@@ -89,9 +89,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut results_only = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let t0 = Instant::now();
-        runner.infer(&inputs)?;
+        let id = runner.infer(&inputs)?;
         let t1 = Instant::now();
-        let out = runner.get_results()?;
+        let out = runner.get_results(id)?;
         let t2 = Instant::now();
         std::hint::black_box(out);
         round_trip.push(t2 - t0);
@@ -111,11 +111,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wall = Instant::now();
     for _ in 0..batches {
         let t0 = Instant::now();
-        for _ in 0..depth {
-            runner.infer_async(&inputs)?;
-        }
-        for _ in 0..depth {
-            std::hint::black_box(runner.get_results()?);
+        let ids = (0..depth).map(|_| runner.infer_async(&inputs)).collect::<Result<Vec<_>, _>>()?;
+        for id in ids {
+            std::hint::black_box(runner.get_results(id)?);
         }
         per_request.push((Instant::now() - t0) / depth as u32);
     }

@@ -15,5 +15,5 @@ pub mod ffi;
 pub mod types;
 
 pub use dll::Bridge;
-pub use engine::{Engine, EngineType};
+pub use engine::{Engine, EngineType, InferInstance, RequestId};
 pub use error::{InferError, InferResult};

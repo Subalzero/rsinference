@@ -82,6 +82,34 @@ pub struct InferInstance {
     outputs: OnceLock<Vec<TensorInfo>>,
 }
 
+/// Identifies one [`infer`](InferInstance::infer) or
+/// [`infer_async`](InferInstance::infer_async) call, so that
+/// [`get_results`](InferInstance::get_results) returns that call's outputs and
+/// no other's.
+///
+/// An id belongs to the instance that returned it: passing it to another
+/// instance is an error, not someone else's results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RequestId {
+    id: u64,
+    /// Address of the issuing runner; it only guards against using an id on
+    /// the wrong instance and is never dereferenced.
+    runner: usize,
+}
+
+impl RequestId {
+    /// The bridge's number for this request. Unique per instance and never 0.
+    pub fn as_u64(self) -> u64 {
+        self.id
+    }
+}
+
+impl std::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "request {}", self.id)
+    }
+}
+
 // Identity is the runner pointer only. Deriving would require Bridge: PartialEq/Eq.
 impl PartialEq for InferInstance {
     fn eq(&self, other: &Self) -> bool {
@@ -118,9 +146,8 @@ impl Drop for InferInstance {
 // - `bridge` is an `Arc`, so the DLL stays loaded until the last instance drops.
 // - All other Rust-side state is `Sync` (`OnceLock`, `PathBuf`, `Arc<Bridge>`).
 //
-// Thread safety here is memory safety only: results are one FIFO per runner,
-// so concurrent `infer` + `get_results` pairs from different threads can
-// receive each other's outputs.
+// Results are looked up by the `RequestId` each infer call returns, so threads
+// sharing an instance each get the outputs of their own requests.
 unsafe impl Send for InferInstance {}
 unsafe impl Sync for InferInstance {}
 
@@ -315,56 +342,67 @@ impl InferInstance {
         tensors.map_err(InferError::from)
     }
 
-    /// Runs inference and waits for it. Fetch the outputs with [`get_results`](Self::get_results).
+    /// Runs inference and waits for it. Returns the id that
+    /// [`get_results`](Self::get_results) takes to return the outputs.
     ///
     /// The bridge reads the input data in place for the duration of the call;
     /// nothing is copied on the Rust side.
-    pub fn infer(&self, inputs: &[Tensor]) -> InferResult<()> {
+    pub fn infer(&self, inputs: &[Tensor]) -> InferResult<RequestId> {
         let infer = self.bridge.runner_infer;
-        self.call_infer(inputs, "runner_infer", |array, err| unsafe { infer(self.runner, array, err) })
+        self.call_infer(inputs, "runner_infer", |array, id, err| unsafe { infer(self.runner, array, id, err) })
     }
 
     /// Queues inference and returns once the bridge has taken a copy of the
-    /// inputs. Fetch the outputs with [`get_results`](Self::get_results); see
-    /// there for the order they come back in.
-    pub fn infer_async(&self, inputs: &[Tensor]) -> InferResult<()> {
+    /// inputs. Returns the id that [`get_results`](Self::get_results) takes to
+    /// wait for and return the outputs.
+    pub fn infer_async(&self, inputs: &[Tensor]) -> InferResult<RequestId> {
         let infer_async = self.bridge.runner_infer_async;
-        self.call_infer(inputs, "runner_infer_async", |array, err| unsafe { infer_async(self.runner, array, err) })
+        self.call_infer(inputs, "runner_infer_async", |array, id, err| unsafe {
+            infer_async(self.runner, array, id, err)
+        })
     }
 
     fn call_infer(
         &self,
         inputs: &[Tensor],
         name: &str,
-        call: impl FnOnce(*mut RSInferTensorArray, *mut RSInferError) -> c_int,
-    ) -> InferResult<()> {
+        call: impl FnOnce(*mut RSInferTensorArray, *mut u64, *mut RSInferError) -> c_int,
+    ) -> InferResult<RequestId> {
         let mut borrowed = BorrowedInputs::new(inputs);
         let mut err = RSInferError::default();
-        let ret = call(borrowed.as_mut_ptr(), &mut err);
+        let mut id = 0u64;
+        let ret = call(borrowed.as_mut_ptr(), &mut id, &mut err);
         if ret != 0 || err.code != 0 || !err.message.is_null() {
             return Err(take_error(&mut err, &self.bridge).unwrap_or(InferError::Backend {
                 message: format!("{name} returned an error"),
             }));
         }
-        Ok(())
+        if id == 0 {
+            return Err(InferError::Backend { message: format!("{name} succeeded but returned no request id") });
+        }
+        Ok(RequestId { id, runner: self.runner as usize })
     }
 
-    /// Outputs of the oldest [`infer`](Self::infer) or
-    /// [`infer_async`](Self::infer_async) call whose results have not been
-    /// fetched yet, waiting for it to finish if needed.
+    /// Outputs of the [`infer`](Self::infer) or
+    /// [`infer_async`](Self::infer_async) call that returned `id`, waiting for
+    /// it to finish if needed.
     ///
-    /// Results come back in the order those calls were made, even when the
-    /// backend runs several requests at once (TensorRT `n_contexts`, OpenVINO
-    /// `num_infer_requests`) and a later one finishes first. Calls that
-    /// returned an error themselves are skipped. With calls made from several
-    /// threads at once, "order" is the order the calls reached the bridge.
-    /// A request that failed while running asynchronously is reported here, as
-    /// the error for its place in the order.
+    /// Results can be fetched in any order and from any thread: each id only
+    /// ever returns its own request's outputs, even when several threads share
+    /// this instance or the backend runs requests at once (TensorRT
+    /// `n_contexts`, OpenVINO `num_infer_requests`). A request that failed
+    /// while running asynchronously is reported here, as the error for its id.
     ///
-    /// Returns an error when no request is waiting to be fetched.
-    pub fn get_results(&self) -> InferResult<Vec<Tensor>> {
+    /// Each request's results are returned once. Returns an error for an id
+    /// whose results were already fetched, or that another instance returned.
+    /// Results that are never fetched stay in memory until the instance is
+    /// dropped.
+    pub fn get_results(&self, id: RequestId) -> InferResult<Vec<Tensor>> {
+        if id.runner != self.runner as usize {
+            return Err(InferError::Backend { message: format!("{id} was returned by a different InferInstance") });
+        }
         let mut err = RSInferError::default();
-        let ptr = unsafe { (self.bridge.runner_get_results)(self.runner, &mut err) };
+        let ptr = unsafe { (self.bridge.runner_get_results)(self.runner, id.id, &mut err) };
         self.take_tensor_array(ptr, &mut err, "runner_get_results")
     }
 
@@ -796,8 +834,8 @@ mod tests {
             // The sample input is static, so the only valid range is its own shape.
             let config = r#"{"profile": {"input": {"min": [1,3,480,640], "opt": [1,3,480,640], "max": [1,3,480,640]}}}"#;
             let instance = engine.create_infer_instance(&sample_model(), Some(config)).unwrap();
-            instance.infer(&[sample_input()]).unwrap();
-            assert_sample_outputs(&instance.get_results().unwrap());
+            let id = instance.infer(&[sample_input()]).unwrap();
+            assert_sample_outputs(&instance.get_results(id).unwrap());
 
             let models = sample_model().parent().unwrap().to_path_buf();
             let cached: Vec<_> = std::fs::read_dir(&models).unwrap()
@@ -825,8 +863,8 @@ mod tests {
         fn openvino_infer_returns_outputs() {
             let Some(engine) = openvino_engine() else { return };
             let instance = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
-            instance.infer(&[sample_input()]).unwrap();
-            assert_sample_outputs(&instance.get_results().unwrap());
+            let id = instance.infer(&[sample_input()]).unwrap();
+            assert_sample_outputs(&instance.get_results(id).unwrap());
         }
     }
 
@@ -834,18 +872,19 @@ mod tests {
         fn openvino_infer_async_returns_outputs() {
             let Some(engine) = openvino_engine() else { return };
             let instance = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
-            instance.infer_async(&[sample_input()]).unwrap();
-            instance.infer_async(&[sample_input()]).unwrap();
-            assert_sample_outputs(&instance.get_results().unwrap());
-            assert_sample_outputs(&instance.get_results().unwrap());
+            let first = instance.infer_async(&[sample_input()]).unwrap();
+            let second = instance.infer_async(&[sample_input()]).unwrap();
+            assert_ne!(first, second);
+            // Results do not have to be fetched in submission order.
+            assert_sample_outputs(&instance.get_results(second).unwrap());
+            assert_sample_outputs(&instance.get_results(first).unwrap());
         }
     }
 
     hardware_test! {
-        fn openvino_get_results_without_infer_fails() {
+        fn openvino_rejects_bad_request_ids() {
             let Some(engine) = openvino_engine() else { return };
-            let instance = engine.create_infer_instance(&sample_model(), OPENVINO_CPU).unwrap();
-            assert!(instance.get_results().is_err());
+            assert_bad_request_ids_are_rejected(&engine, OPENVINO_CPU);
         }
     }
 
@@ -867,8 +906,8 @@ mod tests {
             assert!(matches!(engine.unload(), Err(EngineError::Engine { .. })));
             assert!(bridge.upgrade().is_some(), "the instance must keep the bridge loaded");
 
-            instance.infer(&[sample_input()]).unwrap();
-            assert_sample_outputs(&instance.get_results().unwrap());
+            let id = instance.infer(&[sample_input()]).unwrap();
+            assert_sample_outputs(&instance.get_results(id).unwrap());
 
             drop(instance);
             assert!(bridge.upgrade().is_none(), "the last instance must release the bridge");
@@ -917,8 +956,8 @@ mod tests {
         fn tensorrt_infer_returns_outputs() {
             let Some(engine) = tensorrt_engine() else { return };
             let instance = engine.create_infer_instance(&sample_model(), None).unwrap();
-            instance.infer(&[sample_input()]).unwrap();
-            assert_sample_outputs(&instance.get_results().unwrap());
+            let id = instance.infer(&[sample_input()]).unwrap();
+            assert_sample_outputs(&instance.get_results(id).unwrap());
         }
     }
 
@@ -926,10 +965,12 @@ mod tests {
         fn tensorrt_infer_async_returns_outputs() {
             let Some(engine) = tensorrt_engine() else { return };
             let instance = engine.create_infer_instance(&sample_model(), None).unwrap();
-            instance.infer_async(&[sample_input()]).unwrap();
-            instance.infer_async(&[sample_input()]).unwrap();
-            assert_sample_outputs(&instance.get_results().unwrap());
-            assert_sample_outputs(&instance.get_results().unwrap());
+            let first = instance.infer_async(&[sample_input()]).unwrap();
+            let second = instance.infer_async(&[sample_input()]).unwrap();
+            assert_ne!(first, second);
+            // Results do not have to be fetched in submission order.
+            assert_sample_outputs(&instance.get_results(second).unwrap());
+            assert_sample_outputs(&instance.get_results(first).unwrap());
         }
     }
 
@@ -941,17 +982,58 @@ mod tests {
         input
     }
 
+    /// Asserts `got` matches `want` within tolerance. Exact equality would
+    /// also hold on TensorRT, but OpenVINO may pick a different kernel per
+    /// request.
+    fn assert_close(got: &[Tensor], want: &[Tensor], context: &str) {
+        assert_eq!(got.len(), want.len(), "{context}");
+        for (g, w) in got.iter().zip(want) {
+            assert_eq!(g.name, w.name, "{context}");
+            let (g, w) = (as_f32(&g.data), as_f32(&w.data));
+            let max_diff = g.iter().zip(&w).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-3, "{context}: result does not match its input (max diff {max_diff})");
+        }
+    }
+
+    /// Outputs of one synchronous run of `filled_input(fill)` per fill, from an
+    /// instance with the default config.
+    fn reference_outputs(engine: &Engine, config: Option<&str>, fills: &[f32]) -> Vec<Vec<Tensor>> {
+        let reference = engine.create_infer_instance(&sample_model(), config).unwrap();
+        fills
+            .iter()
+            .map(|&fill| {
+                let id = reference.infer(&[filled_input(fill)]).unwrap();
+                reference.get_results(id).unwrap()
+            })
+            .collect()
+    }
+
+    /// An unknown id, an id fetched twice and an id from another instance are
+    /// all errors, and none of them consumes a pending result.
+    fn assert_bad_request_ids_are_rejected(engine: &Engine, config: Option<&str>) {
+        let instance = engine.create_infer_instance(&sample_model(), config).unwrap();
+        let other = engine.create_infer_instance(&sample_model(), config).unwrap();
+
+        let unknown = RequestId { id: 12345, runner: instance.runner as usize };
+        assert!(instance.get_results(unknown).is_err(), "an id the bridge never returned");
+
+        let id = instance.infer_async(&[sample_input()]).unwrap();
+        assert!(other.get_results(id).is_err(), "an id from another instance");
+        assert_sample_outputs(&instance.get_results(id).unwrap());
+        assert!(instance.get_results(id).is_err(), "an id whose results were already fetched");
+    }
+
     /// Submits several different inputs asynchronously to a backend that runs
-    /// them concurrently, then checks each result belongs to the request in its
-    /// position: get_results must follow submission order, not completion order.
-    fn assert_async_results_in_submission_order(engine: &Engine, config: &str) {
+    /// them concurrently, then fetches them in reverse order: each id must
+    /// return its own request's outputs, whatever order they finish in.
+    fn assert_async_results_match_their_ids(engine: &Engine, config: &str) {
         let fills = [0.0f32, 0.5, -0.25, 1.0, 0.75, -1.0, 0.25, -0.5];
         let reference = engine.create_infer_instance(&sample_model(), None).unwrap();
         let expected: Vec<Vec<Tensor>> = fills
             .iter()
             .map(|&fill| {
-                reference.infer(&[filled_input(fill)]).unwrap();
-                reference.get_results().unwrap()
+                let id = reference.infer(&[filled_input(fill)]).unwrap();
+                reference.get_results(id).unwrap()
             })
             .collect();
         for pair in expected.windows(2) {
@@ -960,21 +1042,42 @@ mod tests {
 
         let concurrent = engine.create_infer_instance(&sample_model(), Some(config)).unwrap();
         for round in 0..3 {
-            for &fill in &fills {
-                concurrent.infer_async(&[filled_input(fill)]).unwrap();
+            let ids: Vec<RequestId> = fills.iter().map(|&fill| concurrent.infer_async(&[filled_input(fill)]).unwrap()).collect();
+            for (i, (id, want)) in ids.iter().zip(&expected).enumerate().rev() {
+                let got = concurrent.get_results(*id).unwrap();
+                assert_close(&got, want, &format!("round {round}: result {i}"));
             }
-            for (i, want) in expected.iter().enumerate() {
-                let got = concurrent.get_results().unwrap();
-                // Exact equality would also hold on TensorRT, but OpenVINO may
-                // pick a different kernel per request; compare within tolerance.
-                for (g, w) in got.iter().zip(want) {
-                    assert_eq!(g.name, w.name);
-                    let (g, w) = (as_f32(&g.data), as_f32(&w.data));
-                    let max_diff = g.iter().zip(&w).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                    assert!(max_diff < 1e-3, "round {round}: result {i} does not match its input (max diff {max_diff})");
-                }
+            for id in ids {
+                assert!(concurrent.get_results(id).is_err(), "{id} was already fetched");
             }
-            assert!(concurrent.get_results().is_err(), "no results should be left over");
+        }
+    }
+
+    /// Several threads share one instance (moved into them through an `Arc`),
+    /// each submitting its own input with `infer` or `infer_async` and fetching
+    /// it by id: every thread must get the outputs for its own input.
+    fn assert_threads_get_their_own_results(engine: &Engine, config: &str) {
+        let fills = [0.0f32, 0.5, -0.25, 1.0, 0.75, -1.0];
+        let expected = Arc::new(reference_outputs(engine, None, &fills));
+        let shared = Arc::new(engine.create_infer_instance(&sample_model(), Some(config)).unwrap());
+
+        let threads: Vec<_> = (0..fills.len())
+            .map(|t| {
+                let (shared, expected) = (Arc::clone(&shared), Arc::clone(&expected));
+                let fill = fills[t];
+                std::thread::spawn(move || {
+                    for round in 0..4 {
+                        let input = [filled_input(fill)];
+                        let id = if (t + round) % 2 == 0 { shared.infer_async(&input) } else { shared.infer(&input) }
+                            .unwrap();
+                        let got = shared.get_results(id).unwrap();
+                        assert_close(&got, &expected[t], &format!("thread {t}, round {round}"));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a worker thread panicked");
         }
     }
 
@@ -987,29 +1090,25 @@ mod tests {
         let expected: Vec<Vec<Tensor>> = fills
             .iter()
             .map(|&fill| {
-                reference.infer(&[filled_input(fill)]).unwrap();
-                reference.get_results().unwrap()
+                let id = reference.infer(&[filled_input(fill)]).unwrap();
+                reference.get_results(id).unwrap()
             })
             .collect();
 
         let single = engine.create_infer_instance(&sample_model(), Some(config)).unwrap();
         for round in 0..5 {
-            for (i, &fill) in fills.iter().enumerate() {
-                if (i + round) % 2 == 0 {
-                    single.infer_async(&[filled_input(fill)]).unwrap();
-                } else {
-                    single.infer(&[filled_input(fill)]).unwrap();
-                }
+            let ids: Vec<RequestId> = fills
+                .iter()
+                .enumerate()
+                .map(|(i, &fill)| {
+                    let input = [filled_input(fill)];
+                    if (i + round) % 2 == 0 { single.infer_async(&input) } else { single.infer(&input) }.unwrap()
+                })
+                .collect();
+            for (i, (id, want)) in ids.iter().zip(&expected).enumerate() {
+                let got = single.get_results(*id).unwrap();
+                assert_close(&got, want, &format!("round {round}: result {i}"));
             }
-            for (i, want) in expected.iter().enumerate() {
-                let got = single.get_results().unwrap();
-                for (g, w) in got.iter().zip(want) {
-                    let (g, w) = (as_f32(&g.data), as_f32(&w.data));
-                    let max_diff = g.iter().zip(&w).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                    assert!(max_diff < 1e-3, "round {round}: result {i} does not match its input (max diff {max_diff})");
-                }
-            }
-            assert!(single.get_results().is_err(), "no results should be left over");
         }
     }
 
@@ -1028,16 +1127,30 @@ mod tests {
     }
 
     hardware_test! {
-        fn tensorrt_async_results_follow_submission_order() {
+        fn tensorrt_async_results_match_their_ids() {
             let Some(engine) = tensorrt_engine() else { return };
-            assert_async_results_in_submission_order(&engine, r#"{"n_contexts": 4}"#);
+            assert_async_results_match_their_ids(&engine, r#"{"n_contexts": 4}"#);
         }
     }
 
     hardware_test! {
-        fn openvino_async_results_follow_submission_order() {
+        fn openvino_async_results_match_their_ids() {
             let Some(engine) = openvino_engine() else { return };
-            assert_async_results_in_submission_order(&engine, r#"{"num_infer_requests": 4}"#);
+            assert_async_results_match_their_ids(&engine, r#"{"num_infer_requests": 4}"#);
+        }
+    }
+
+    hardware_test! {
+        fn tensorrt_threads_get_their_own_results() {
+            let Some(engine) = tensorrt_engine() else { return };
+            assert_threads_get_their_own_results(&engine, r#"{"n_contexts": 4}"#);
+        }
+    }
+
+    hardware_test! {
+        fn openvino_threads_get_their_own_results() {
+            let Some(engine) = openvino_engine() else { return };
+            assert_threads_get_their_own_results(&engine, r#"{"num_infer_requests": 4}"#);
         }
     }
 
@@ -1057,10 +1170,10 @@ mod tests {
                 let mut input = sample_input();
                 input.data = std::iter::repeat_n(fill.to_ne_bytes(), 3 * 480 * 640).flatten().collect();
 
-                graph.infer(&[input.clone()]).unwrap();
-                let from_graph = graph.get_results().unwrap();
-                direct.infer_async(&[input]).unwrap();
-                let from_direct = direct.get_results().unwrap();
+                let id = graph.infer(&[input.clone()]).unwrap();
+                let from_graph = graph.get_results(id).unwrap();
+                let id = direct.infer_async(&[input]).unwrap();
+                let from_direct = direct.get_results(id).unwrap();
 
                 assert_sample_outputs(&from_graph);
                 assert_eq!(from_graph, from_direct, "graph and direct outputs differ for fill {fill}");
@@ -1072,10 +1185,9 @@ mod tests {
     }
 
     hardware_test! {
-        fn tensorrt_get_results_without_infer_fails() {
+        fn tensorrt_rejects_bad_request_ids() {
             let Some(engine) = tensorrt_engine() else { return };
-            let instance = engine.create_infer_instance(&sample_model(), None).unwrap();
-            assert!(instance.get_results().is_err());
+            assert_bad_request_ids_are_rejected(&engine, None);
         }
     }
 }

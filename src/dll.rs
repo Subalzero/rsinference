@@ -147,7 +147,7 @@ type FnIntarrayDestroy = unsafe extern "C" fn(array: *mut ffi::RSInferIntArray);
 type FnErrorCleanmsg = unsafe extern "C" fn(error: *mut ffi::RSInferError);
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
 
-const SUPPORTED_BRIDGE_ABI_VERSION: u32 = 3;
+const SUPPORTED_BRIDGE_ABI_VERSION: u32 = 4;
 
 type FnTensorCreate = unsafe extern "C" fn(
     name: *const c_char,
@@ -167,13 +167,17 @@ type FnRunnerCreate = unsafe extern "C" fn(
     error: *mut ffi::RSInferError,
 ) -> *mut ffi::RSInferenceRunner;
 type FnRunnerDestroy = unsafe extern "C" fn(runner: *mut ffi::RSInferenceRunner);
+/// Shared by `infer` and `infer_async`. On success `request_id` receives the id
+/// that `get_results` takes; it is 0 on failure.
 type FnRunnerInfer = unsafe extern "C" fn(
     runner: *mut ffi::RSInferenceRunner,
     input_tensors: *mut ffi::RSInferTensorArray,
+    request_id: *mut u64,
     error: *mut ffi::RSInferError,
 ) -> c_int;
 type FnRunnerGetResults = unsafe extern "C" fn(
     runner: *mut ffi::RSInferenceRunner,
+    request_id: u64,
     error: *mut ffi::RSInferError,
 ) -> *mut ffi::RSInferTensorArray;
 /// Shared by `get_input_tensors_info` and `get_output_tensors_info`: each tensor

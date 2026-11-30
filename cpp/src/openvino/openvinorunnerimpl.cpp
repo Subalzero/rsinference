@@ -404,13 +404,16 @@ void rs_inference_runner_destroy(RSInferenceRunner* runner)
     std::free(runner);
 }
 
-int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, RSInferError* error)
+int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, uint64_t* request_id, RSInferError* error)
 {
     try
     {
         auto* backend = get_runner(runner);
+        if (!request_id)
+            throw std::invalid_argument("Request id cannot be null");
+        *request_id = 0;
         const auto inputs = make_views(input_tensors);
-        backend->process(std::span<const rsinfer::OpenVINOInputView>(inputs));
+        *request_id = backend->process(std::span<const rsinfer::OpenVINOInputView>(inputs));
         return ERROR_CODE_SUCCESS;
     }
     catch (const std::invalid_argument& e)
@@ -425,13 +428,16 @@ int rs_inference_runner_infer(RSInferenceRunner* runner, RSInferTensorArray* inp
     }
 }
 
-int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, RSInferError* error)
+int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArray* input_tensors, uint64_t* request_id, RSInferError* error)
 {
     try
     {
         auto* backend = get_runner(runner);
+        if (!request_id)
+            throw std::invalid_argument("Request id cannot be null");
+        *request_id = 0;
         const auto inputs = make_views(input_tensors);
-        backend->process_async(std::span<const rsinfer::OpenVINOInputView>(inputs));
+        *request_id = backend->process_async(std::span<const rsinfer::OpenVINOInputView>(inputs));
         return ERROR_CODE_SUCCESS;
     }
     catch (const std::invalid_argument& e)
@@ -446,14 +452,19 @@ int rs_inference_runner_infer_async(RSInferenceRunner* runner, RSInferTensorArra
     }
 }
 
-RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, RSInferError* error)
+RSInferTensorArray* rs_inference_runner_get_results(RSInferenceRunner* runner, uint64_t request_id, RSInferError* error)
 {
     try
     {
         auto* backend = get_runner(runner);
         std::vector<rsinfer::Tensor> outputs;
-        backend->get(outputs);
+        backend->get(request_id, outputs);
         return make_output(outputs, error);
+    }
+    catch (const std::invalid_argument& e)
+    {
+        set_error(error, ERROR_CODE_INVALID_ARGUMENTS, std::string("Failed to get OpenVINO results: ") + e.what());
+        return nullptr;
     }
     catch (const std::exception& e)
     {
