@@ -38,7 +38,6 @@
 
 use std::ffi::{c_int, c_longlong, c_void, CString};
 use std::ptr::{self, NonNull};
-use std::sync::Arc;
 
 use crate::dll::{take_error, BufferApi};
 use crate::engine::{InferInstance, RequestId};
@@ -128,14 +127,24 @@ pub struct BufferInfo {
 ///
 /// A buffer belongs to its bridge, not to the instance that allocated it: any
 /// [`InferInstance`] of the same [`Engine`](crate::Engine) can use it, and it may
-/// outlive the instance that made it. It keeps the bridge loaded while it lives.
+/// outlive the instance that made it. It borrows the engine, so it cannot
+/// outlive that:
+///
+/// ```compile_fail,E0597
+/// # use rsinference::{Engine, EngineType, MemoryKind};
+/// let buffer = {
+///     let engine = Engine::load(EngineType::TensorRT).unwrap();
+///     let instance = engine.create_infer_instance(&"model.onnx".into(), None).unwrap();
+///     instance.alloc_buffer(MemoryKind::Cuda, 16).unwrap()
+/// };
+/// ```
 ///
 /// Dropping a buffer that an asynchronous request still uses is safe: the bridge
 /// holds its own reference until the request finishes.
-pub struct DeviceBuffer {
+pub struct DeviceBuffer<'e> {
     ptr: NonNull<RSInferBuffer>,
     api: BufferApi,
-    bridge: Arc<Bridge>,
+    bridge: &'e Bridge,
     info: BufferInfo,
 }
 
@@ -143,26 +152,27 @@ pub struct DeviceBuffer {
 // thread-safe, and a buffer is not tied to the thread that created it. The
 // handle is owned by this value alone and destroyed exactly once, in `Drop`
 // (which takes `&mut self`, so no other call can be in flight). Writes from the
-// host go through `upload`, which takes `&mut self`.
-unsafe impl Send for DeviceBuffer {}
-unsafe impl Sync for DeviceBuffer {}
+// host go through `upload`, which takes `&mut self`. `bridge` borrows the
+// Engine, so the DLL stays loaded on whichever thread the buffer is used.
+unsafe impl Send for DeviceBuffer<'_> {}
+unsafe impl Sync for DeviceBuffer<'_> {}
 
-impl std::fmt::Debug for DeviceBuffer {
+impl std::fmt::Debug for DeviceBuffer<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeviceBuffer").field("ptr", &self.ptr).field("info", &self.info).finish_non_exhaustive()
     }
 }
 
-impl Drop for DeviceBuffer {
+impl Drop for DeviceBuffer<'_> {
     fn drop(&mut self) {
-        // `drop` runs before the fields are dropped, so the bridge is still loaded.
+        // `bridge` borrows the Engine, so the library is still loaded.
         unsafe { (self.api.buffer_destroy)(self.ptr.as_ptr()) };
     }
 }
 
-impl DeviceBuffer {
+impl<'e> DeviceBuffer<'e> {
     /// Takes ownership of a handle the bridge just returned, reading its info once.
-    fn adopt(ptr: *mut RSInferBuffer, err: &mut RSInferError, api: BufferApi, bridge: &Arc<Bridge>, call: &str) -> InferResult<Self> {
+    fn adopt(ptr: *mut RSInferBuffer, err: &mut RSInferError, api: BufferApi, bridge: &'e Bridge, call: &str) -> InferResult<Self> {
         let Some(ptr) = NonNull::new(ptr) else {
             return Err(take_error(err, bridge).unwrap_or_else(|| backend(format!("{call} returned null"))));
         };
@@ -181,7 +191,7 @@ impl DeviceBuffer {
             })
         });
         match info {
-            Ok(info) => Ok(Self { ptr, api, bridge: Arc::clone(bridge), info }),
+            Ok(info) => Ok(Self { ptr, api, bridge, info }),
             Err(error) => {
                 unsafe { (api.buffer_destroy)(ptr.as_ptr()) };
                 Err(error)
@@ -213,7 +223,7 @@ impl DeviceBuffer {
         let ret = unsafe {
             (self.api.buffer_upload)(self.ptr.as_ptr(), offset, data.as_ptr().cast::<c_void>(), data.len(), &mut err)
         };
-        status(ret, &mut err, &self.bridge, "buffer_upload")
+        status(ret, &mut err, self.bridge, "buffer_upload")
     }
 
     /// Copies `out.len()` bytes starting at byte `offset` into `out`.
@@ -226,7 +236,7 @@ impl DeviceBuffer {
         let ret = unsafe {
             (self.api.buffer_download)(self.ptr.as_ptr(), offset, out.as_mut_ptr().cast::<c_void>(), out.len(), &mut err)
         };
-        status(ret, &mut err, &self.bridge, "buffer_download")
+        status(ret, &mut err, self.bridge, "buffer_download")
     }
 
     /// The whole buffer, copied to the host.
@@ -246,7 +256,7 @@ impl DeviceBuffer {
         let mut out = RSInferExternalMemory { struct_size: size_of::<RSInferExternalMemory>(), ..Default::default() };
         let mut err = RSInferError::default();
         let ret = unsafe { (self.api.buffer_native_handle)(self.ptr.as_ptr(), &mut out, &mut err) };
-        status(ret, &mut err, &self.bridge, "buffer_native_handle")?;
+        status(ret, &mut err, self.bridge, "buffer_native_handle")?;
         Ok(out)
     }
 
@@ -273,19 +283,19 @@ impl DeviceBuffer {
 
     /// Whether copying from `src` into this buffer is a direct peer-to-peer copy
     /// (also true on the same device), rather than one staged through host memory.
-    pub fn is_peer_copy_from(&self, src: &DeviceBuffer) -> InferResult<bool> {
+    pub fn is_peer_copy_from(&self, src: &DeviceBuffer<'_>) -> InferResult<bool> {
         self.same_bridge(src)?;
         let mut is_peer: c_int = 0;
         let mut err = RSInferError::default();
         let ret = unsafe { (self.api.buffer_copy_path)(self.ptr.as_ptr(), src.ptr.as_ptr(), &mut is_peer, &mut err) };
-        status(ret, &mut err, &self.bridge, "buffer_copy_path")?;
+        status(ret, &mut err, self.bridge, "buffer_copy_path")?;
         Ok(is_peer != 0)
     }
 
     /// Rejects a buffer of another bridge: its handle would be read by C++ code
     /// that did not create it.
-    fn same_bridge(&self, other: &DeviceBuffer) -> InferResult<()> {
-        if Arc::ptr_eq(&self.bridge, &other.bridge) {
+    fn same_bridge(&self, other: &DeviceBuffer<'_>) -> InferResult<()> {
+        if ptr::eq(self.bridge, other.bridge) {
             Ok(())
         } else {
             Err(backend("the buffers belong to different bridges".to_string()))
@@ -303,13 +313,13 @@ pub struct BufferTensor<'b> {
     pub dtype: Dtype,
     /// Concrete dimensions; inputs must not contain `-1`.
     pub shape: Shape,
-    pub buffer: &'b DeviceBuffer,
+    pub buffer: &'b DeviceBuffer<'b>,
     pub offset: usize,
 }
 
 impl<'b> BufferTensor<'b> {
     /// Binds the start of `buffer`.
-    pub fn new(name: impl Into<String>, dtype: Dtype, shape: Shape, buffer: &'b DeviceBuffer) -> Self {
+    pub fn new(name: impl Into<String>, dtype: Dtype, shape: Shape, buffer: &'b DeviceBuffer<'b>) -> Self {
         Self { name: name.into(), dtype, shape, buffer, offset: 0 }
     }
 
@@ -365,7 +375,7 @@ impl CBindings {
     }
 }
 
-impl InferInstance {
+impl<'e> InferInstance<'e> {
     /// Whether this instance's bridge supports device buffers.
     pub fn supports_buffers(&self) -> bool {
         self.bridge().buffers.is_some()
@@ -388,7 +398,7 @@ impl InferInstance {
     }
 
     /// Allocates `bytes` of uninitialized memory of `kind` on this instance's device.
-    pub fn alloc_buffer(&self, kind: MemoryKind, bytes: usize) -> InferResult<DeviceBuffer> {
+    pub fn alloc_buffer(&self, kind: MemoryKind, bytes: usize) -> InferResult<DeviceBuffer<'e>> {
         let api = self.buffer_api()?;
         let mut err = RSInferError::default();
         let ptr = unsafe { (api.buffer_alloc)(self.runner(), kind.raw(), bytes, &mut err) };
@@ -402,7 +412,7 @@ impl InferInstance {
     /// (this instance's device), and must stay allocated until the returned
     /// buffer is dropped and every request that used it has finished. Dropping
     /// the buffer does not free it.
-    pub unsafe fn import_cuda_buffer(&self, ptr: *mut c_void, device: i32, bytes: usize) -> InferResult<DeviceBuffer> {
+    pub unsafe fn import_cuda_buffer(&self, ptr: *mut c_void, device: i32, bytes: usize) -> InferResult<DeviceBuffer<'e>> {
         let mut memory = self.external_memory(MemoryKind::Cuda, bytes);
         memory.u.cuda.ptr = ptr;
         memory.u.cuda.device = device;
@@ -416,7 +426,7 @@ impl InferInstance {
     /// `ptr` must point to at least `bytes` bytes that stay allocated, and are
     /// not accessed except through the buffer, until the buffer is dropped and
     /// every request that used it has finished.
-    pub unsafe fn import_host_buffer(&self, ptr: *mut c_void, bytes: usize) -> InferResult<DeviceBuffer> {
+    pub unsafe fn import_host_buffer(&self, ptr: *mut c_void, bytes: usize) -> InferResult<DeviceBuffer<'e>> {
         let mut memory = self.external_memory(MemoryKind::Host, bytes);
         memory.u.host.ptr = ptr;
         self.import(&memory)
@@ -429,7 +439,7 @@ impl InferInstance {
     /// `cl_mem` must be a buffer of at least `bytes` bytes in `cl_context`, and
     /// must stay alive until the returned buffer is dropped and every request
     /// that used it has finished.
-    pub unsafe fn import_opencl_buffer(&self, cl_mem: *mut c_void, cl_context: *mut c_void, bytes: usize) -> InferResult<DeviceBuffer> {
+    pub unsafe fn import_opencl_buffer(&self, cl_mem: *mut c_void, cl_context: *mut c_void, bytes: usize) -> InferResult<DeviceBuffer<'e>> {
         let mut memory = self.external_memory(MemoryKind::OpenCL, bytes);
         memory.u.opencl.cl_mem = cl_mem;
         memory.u.opencl.cl_context = cl_context;
@@ -447,7 +457,7 @@ impl InferInstance {
 
     /// # Safety
     /// As for the public import functions.
-    unsafe fn import(&self, memory: &RSInferExternalMemory) -> InferResult<DeviceBuffer> {
+    unsafe fn import(&self, memory: &RSInferExternalMemory) -> InferResult<DeviceBuffer<'e>> {
         let api = self.buffer_api()?;
         let mut err = RSInferError::default();
         let handle = (api.buffer_import)(self.runner(), memory, &mut err);
@@ -540,18 +550,18 @@ impl InferInstance {
 
     /// Copies `bytes` bytes from `src` to `dst`, which may be on different
     /// devices, and waits for the copy. `dst` must be on this instance's device.
-    pub fn copy_buffer(&self, dst: &DeviceBuffer, dst_offset: usize, src: &DeviceBuffer, src_offset: usize, bytes: usize) -> InferResult<()> {
+    pub fn copy_buffer(&self, dst: &DeviceBuffer<'_>, dst_offset: usize, src: &DeviceBuffer<'_>, src_offset: usize, bytes: usize) -> InferResult<()> {
         let id = self.call_copy_buffer(dst, dst_offset, src, src_offset, bytes, false)?;
         self.wait(id)
     }
 
     /// Like [`copy_buffer`](Self::copy_buffer), but returns once the copy is
     /// queued. The copy runs after any request still writing `src`.
-    pub fn copy_buffer_async(&self, dst: &DeviceBuffer, dst_offset: usize, src: &DeviceBuffer, src_offset: usize, bytes: usize) -> InferResult<RequestId> {
+    pub fn copy_buffer_async(&self, dst: &DeviceBuffer<'_>, dst_offset: usize, src: &DeviceBuffer<'_>, src_offset: usize, bytes: usize) -> InferResult<RequestId> {
         self.call_copy_buffer(dst, dst_offset, src, src_offset, bytes, true)
     }
 
-    fn call_copy_buffer(&self, dst: &DeviceBuffer, dst_offset: usize, src: &DeviceBuffer, src_offset: usize, bytes: usize, async_: bool) -> InferResult<RequestId> {
+    fn call_copy_buffer(&self, dst: &DeviceBuffer<'_>, dst_offset: usize, src: &DeviceBuffer<'_>, src_offset: usize, bytes: usize, async_: bool) -> InferResult<RequestId> {
         let api = self.buffer_api()?;
         self.own_buffer(dst)?;
         self.own_buffer(src)?;
@@ -575,8 +585,8 @@ impl InferInstance {
     }
 
     /// Rejects a buffer that another bridge created.
-    fn own_buffer(&self, buffer: &DeviceBuffer) -> InferResult<()> {
-        if Arc::ptr_eq(self.bridge(), &buffer.bridge) {
+    fn own_buffer(&self, buffer: &DeviceBuffer<'_>) -> InferResult<()> {
+        if ptr::eq(self.bridge(), buffer.bridge) {
             Ok(())
         } else {
             Err(backend("the buffer belongs to a different bridge than this instance".to_string()))
@@ -684,19 +694,24 @@ mod tests {
     const OPENVINO_GPU: Setup = Setup { engine: EngineType::OpenVINO, config: Some(r#"{"device": "GPU"}"#), kind: MemoryKind::OpenCL };
 
     impl Setup {
-        /// The engine and an instance, or None when this machine cannot run it
-        /// (outside CI): OpenVINO not installed, or no Intel GPU.
-        fn open(self) -> Option<(Engine, InferInstance)> {
-            let engine = match Engine::load(self.engine) {
-                Ok(engine) => engine,
+        /// The engine, or None when this machine cannot load it (outside CI):
+        /// OpenVINO not installed.
+        fn engine(self) -> Option<Engine> {
+            match Engine::load(self.engine) {
+                Ok(engine) => Some(engine),
                 Err(err) if std::env::var_os("CI").is_none() => {
                     eprintln!("skipping {self:?}: {err}");
-                    return None;
+                    None
                 }
                 Err(err) => panic!("{self:?}: {err}"),
-            };
+            }
+        }
+
+        /// An instance of the sample model, or None when this machine has no
+        /// Intel GPU for an OpenCL setup.
+        fn instance(self, engine: &Engine) -> Option<InferInstance<'_>> {
             match engine.create_infer_instance(&sample_model(), self.config) {
-                Ok(instance) => Some((engine, instance)),
+                Ok(instance) => Some(instance),
                 Err(err) if self.kind == MemoryKind::OpenCL => {
                     eprintln!("skipping {self:?}: no OpenVINO GPU ({err})");
                     None
@@ -705,8 +720,13 @@ mod tests {
             }
         }
 
-        fn instance(self) -> Option<InferInstance> {
-            self.open().map(|(_engine, instance)| instance)
+        /// Runs `check` on an instance, if this machine can make one.
+        fn with_instance(self, check: impl FnOnce(&InferInstance<'_>)) {
+            if let Some(engine) = self.engine() {
+                if let Some(instance) = self.instance(&engine) {
+                    check(&instance);
+                }
+            }
         }
     }
 
@@ -732,13 +752,13 @@ mod tests {
         assert!(max_diff < 1e-3, "{context}: max diff {max_diff}");
     }
 
-    struct Io {
-        input: DeviceBuffer,
-        scores: DeviceBuffer,
-        boxes: DeviceBuffer,
+    struct Io<'e> {
+        input: DeviceBuffer<'e>,
+        scores: DeviceBuffer<'e>,
+        boxes: DeviceBuffer<'e>,
     }
 
-    fn alloc_io(instance: &InferInstance, kind: MemoryKind, fill: f32) -> Io {
+    fn alloc_io<'e>(instance: &InferInstance<'e>, kind: MemoryKind, fill: f32) -> Io<'e> {
         let mut input = instance.alloc_buffer(kind, INPUT_BYTES).unwrap();
         input.upload(0, &filled(fill)).unwrap();
         Io {
@@ -748,7 +768,7 @@ mod tests {
         }
     }
 
-    fn bindings(io: &Io) -> (Vec<BufferTensor<'_>>, Vec<BufferTensor<'_>>) {
+    fn bindings<'b>(io: &'b Io<'_>) -> (Vec<BufferTensor<'b>>, Vec<BufferTensor<'b>>) {
         (
             vec![BufferTensor::new("input", Dtype::F32, INPUT_SHAPE.to_vec(), &io.input)],
             vec![
@@ -772,7 +792,8 @@ mod tests {
     // --- Checks shared by every backend ---------------------------------
 
     fn round_trip(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         for kind in [MemoryKind::Host, setup.kind] {
             let mut buffer = instance.alloc_buffer(kind, 64).unwrap();
             let info = *buffer.info();
@@ -798,7 +819,8 @@ mod tests {
     }
 
     fn resolves_output_shapes(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         let input = instance.input_info(0).unwrap().with_shape(INPUT_SHAPE.to_vec());
         let mut outputs = instance.resolve_output_shapes(&[input]).unwrap();
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -810,7 +832,8 @@ mod tests {
     }
 
     fn matches_host_inference(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         let (want_scores, want_boxes) = host_outputs(&instance, 0.5);
         for kind in [setup.kind, MemoryKind::Host] {
             let io = alloc_io(&instance, kind, 0.5);
@@ -825,7 +848,8 @@ mod tests {
     }
 
     fn keeps_dropped_buffers_alive(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         let (want_scores, _) = host_outputs(&instance, 0.25);
         let io = alloc_io(&instance, setup.kind, 0.25);
         let (inputs, outputs) = bindings(&io);
@@ -846,7 +870,8 @@ mod tests {
     }
 
     fn get_results_reads_buffers_back(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         let (want_scores, want_boxes) = host_outputs(&instance, 0.75);
         let io = alloc_io(&instance, setup.kind, 0.75);
         let (inputs, outputs) = bindings(&io);
@@ -858,7 +883,8 @@ mod tests {
     }
 
     fn chained_requests_see_earlier_outputs(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         // Request 2 reads what copy 1 writes, both queued without waiting.
         let (want_scores, _) = host_outputs(&instance, 0.5);
         let mut staging = instance.alloc_buffer(MemoryKind::Host, INPUT_BYTES).unwrap();
@@ -873,7 +899,8 @@ mod tests {
     }
 
     fn copies_between_kinds(setup: Setup) {
-        let Some(instance) = setup.instance() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         let mut host = instance.alloc_buffer(MemoryKind::Host, 32).unwrap();
         let device = instance.alloc_buffer(setup.kind, 32).unwrap();
         let back = instance.alloc_buffer(MemoryKind::Host, 32).unwrap();
@@ -889,7 +916,8 @@ mod tests {
     }
 
     fn checks_owners(setup: Setup) {
-        let Some((engine, instance)) = setup.open() else { return };
+        let Some(engine) = setup.engine() else { return };
+        let Some(instance) = setup.instance(&engine) else { return };
         let other = engine.create_infer_instance(&sample_model(), setup.config).unwrap();
         let src = instance.alloc_buffer(setup.kind, 16).unwrap();
         let dst = instance.alloc_buffer(setup.kind, 16).unwrap();
@@ -902,7 +930,8 @@ mod tests {
         }
 
         // A second load of the same DLL is a different Bridge.
-        let Some(foreign) = setup.instance() else { return };
+        let Some(foreign_engine) = setup.engine() else { return };
+        let Some(foreign) = setup.instance(&foreign_engine) else { return };
         assert!(foreign.copy_buffer(&dst, 0, &src, 0, 16).is_err());
     }
 
@@ -952,27 +981,28 @@ mod tests {
     hardware_test! {
         fn memory_caps_per_backend() {
             let all = |kinds: &[MemoryKind]| kinds.iter().fold(0, |mask, kind| mask | kind.bit());
-            if let Some(instance) = TENSORRT.instance() {
+            TENSORRT.with_instance(|instance| {
                 assert!(instance.supports_buffers());
                 let caps = instance.memory_caps().unwrap();
                 assert_eq!(caps, MemoryCaps { alloc: all(&[MemoryKind::Host, MemoryKind::Cuda]), import: all(&[MemoryKind::Cuda]) });
-            }
-            if let Some(instance) = OPENVINO_CPU.instance() {
+            });
+            OPENVINO_CPU.with_instance(|instance| {
                 assert!(instance.supports_buffers());
                 let caps = instance.memory_caps().unwrap();
                 assert_eq!(caps, MemoryCaps { alloc: all(&[MemoryKind::Host]), import: all(&[MemoryKind::Host]) });
                 assert!(instance.alloc_buffer(MemoryKind::OpenCL, 16).is_err(), "no OpenCL on the CPU");
-            }
-            if let Some(instance) = OPENVINO_GPU.instance() {
+            });
+            OPENVINO_GPU.with_instance(|instance| {
                 let both = all(&[MemoryKind::Host, MemoryKind::OpenCL]);
                 assert_eq!(instance.memory_caps().unwrap(), MemoryCaps { alloc: both, import: both });
-            }
+            });
         }
     }
 
     hardware_test! {
         fn tensorrt_imported_cuda_memory_aliases_its_owner() {
-            let Some(instance) = TENSORRT.instance() else { return };
+            let Some(engine) = TENSORRT.engine() else { return };
+            let Some(instance) = TENSORRT.instance(&engine) else { return };
             let mut owner = instance.alloc_buffer(MemoryKind::Cuda, 16).unwrap();
             let ptr = owner.cuda_ptr().unwrap();
             // SAFETY: `owner` keeps the memory alive past `alias`, and no request uses it.
@@ -991,7 +1021,7 @@ mod tests {
 
     hardware_test! {
         fn tensorrt_instance_on_a_cuda_context_runs_buffers() {
-            let Some((engine, _)) = TENSORRT.open() else { return };
+            let Some(engine) = TENSORRT.engine() else { return };
             // SAFETY: a null stream lets the runner use its own streams.
             let instance = unsafe { engine.create_infer_instance_on_cuda(&sample_model(), None, 0, ptr::null_mut()) }.unwrap();
             let (want_scores, _) = host_outputs(&instance, 0.5);
@@ -1009,7 +1039,8 @@ mod tests {
 
     hardware_test! {
         fn openvino_host_buffers_bind_at_offsets() {
-            let Some(instance) = OPENVINO_CPU.instance() else { return };
+            let Some(engine) = OPENVINO_CPU.engine() else { return };
+            let Some(instance) = OPENVINO_CPU.instance(&engine) else { return };
             let (want_scores, want_boxes) = host_outputs(&instance, 0.5);
             // Input and both outputs packed into one buffer, each at an offset.
             let total = 64 + INPUT_BYTES + SCORES_BYTES + BOXES_BYTES;
@@ -1034,7 +1065,8 @@ mod tests {
 
     hardware_test! {
         fn openvino_imported_host_memory_is_used_in_place() {
-            let Some(instance) = OPENVINO_CPU.instance() else { return };
+            let Some(engine) = OPENVINO_CPU.engine() else { return };
+            let Some(instance) = OPENVINO_CPU.instance(&engine) else { return };
             let (want_scores, _) = host_outputs(&instance, 0.5);
             let mut input = filled(0.5);
             let mut scores = vec![0u8; SCORES_BYTES];
@@ -1061,7 +1093,8 @@ mod tests {
 
     hardware_test! {
         fn openvino_gpu_opencl_buffers_need_offset_zero() {
-            let Some(instance) = OPENVINO_GPU.instance() else { return };
+            let Some(engine) = OPENVINO_GPU.engine() else { return };
+            let Some(instance) = OPENVINO_GPU.instance(&engine) else { return };
             let input = instance.alloc_buffer(MemoryKind::OpenCL, INPUT_BYTES + 64).unwrap();
             let io = alloc_io(&instance, MemoryKind::OpenCL, 0.5);
             let err = instance
@@ -1076,7 +1109,8 @@ mod tests {
 
     hardware_test! {
         fn openvino_gpu_shares_opencl_memory_and_context() {
-            let Some((engine, instance)) = OPENVINO_GPU.open() else { return };
+            let Some(engine) = OPENVINO_GPU.engine() else { return };
+            let Some(instance) = OPENVINO_GPU.instance(&engine) else { return };
             let (want_scores, _) = host_outputs(&instance, 0.5);
             let mut owner = instance.alloc_buffer(MemoryKind::OpenCL, 16).unwrap();
             let (cl_mem, cl_context) = owner.opencl_handle().unwrap();

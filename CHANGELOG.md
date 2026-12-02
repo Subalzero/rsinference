@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Breaking changes
+
+- **Instances and buffers borrow their `Engine`.** `InferInstance<'e>` and
+  `DeviceBuffer<'e>` now hold a reference to the engine's bridge instead of an
+  `Arc`, so the compiler rejects using one after its engine is dropped, and
+  `Engine::unload` no longer fails at run time with live instances: it does not
+  compile. `Engine::instance_count` is removed. Share an instance between
+  threads by reference in `std::thread::scope` instead of an `Arc` with
+  `std::thread::spawn`.
+
+### Fixes
+
+- **A `RequestId` from a dropped instance is always rejected.** Ids used to be
+  matched to their instance by runner address, so a later instance whose runner
+  reused that address accepted them and could return its own request's outputs.
+  Each instance now has a process-unique serial that its ids carry.
+
 ### Device buffers (bridge ABI 5)
 
 - **Inputs and outputs can stay on the GPU.** `InferInstance::alloc_buffer`

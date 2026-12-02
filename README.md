@@ -207,9 +207,30 @@ let outputs_a = runner.get_results(first)?;
 ```
 
 Each id returns its own request's outputs exactly once, so one `InferInstance`
-can be shared between threads (it is `Send + Sync`; wrap it in an `Arc`) and
-every thread still gets its own results. Results that are never fetched stay in
-memory until the instance is dropped.
+can be shared between threads and every thread still gets its own results.
+Results that are never fetched stay in memory until the instance is dropped.
+
+An `InferInstance<'e>` (and every `DeviceBuffer<'e>` it allocates) borrows the
+`Engine` that created it, so the compiler guarantees the bridge library stays
+loaded while they live, and `Engine::unload` only compiles once they are gone.
+Share an instance between threads by reference inside `std::thread::scope`:
+
+```rust
+let runner = &runner;
+std::thread::scope(|s| {
+    for inputs in &batches {
+        s.spawn(move || -> rsinference::InferResult<_> {
+            let id = runner.infer(inputs)?;
+            runner.get_results(id)
+        });
+    }
+});
+```
+
+`std::thread::spawn` and `tokio::spawn` need `'static` values, so they cannot
+take an instance. For a long-running server, run the inference workers in a
+scope that lasts for the whole program and hand requests to them over a channel;
+the channel's sender is `'static` and can go anywhere, including async tasks.
 
 Tensor shapes use signed `i64` dimensions so dynamic or unresolved dimensions
 reported by a backend (such as `-1`) are preserved.
