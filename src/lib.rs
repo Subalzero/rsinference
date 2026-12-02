@@ -8,12 +8,14 @@
 //! bindings, so `libclang` and `cpp/include/public/rsinference.h` are required
 //! to build this crate.
 
+pub mod buffer;
 pub mod dll;
 pub mod engine;
 pub mod error;
 pub mod ffi;
 pub mod types;
 
+pub use buffer::{BufferInfo, BufferTensor, DeviceBuffer, MemoryCaps, MemoryKind};
 pub use dll::Bridge;
 pub use engine::{Engine, EngineType, InferInstance, RequestId};
 pub use error::{InferError, InferResult};

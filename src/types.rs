@@ -51,6 +51,12 @@ pub struct TensorInfo {
 }
 
 impl TensorInfo {
+    /// The same tensor with a concrete `shape`, e.g. to describe an input for
+    /// [`InferInstance::resolve_output_shapes`](crate::InferInstance::resolve_output_shapes).
+    pub fn with_shape(&self, shape: Shape) -> TensorInfo {
+        TensorInfo { name: self.name.clone(), shape, dtype: self.dtype }
+    }
+
     /// Whether the shape is not fully known: some dimension is dynamic
     /// (negative), or the shape is empty.
     ///
