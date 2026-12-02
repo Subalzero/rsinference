@@ -186,7 +186,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`create_infer_instance` accepts an optional backend JSON configuration string.
+`create_infer_instance` accepts an optional backend JSON configuration string;
+see [docs/tensorrt-config.md](docs/tensorrt-config.md) and
+[docs/openvino-config.md](docs/openvino-config.md) for the keys each backend
+accepts.
 `InferInstance` also provides `inputs_info` and `outputs_info` (name, shape
 and dtype of every model input/output as `TensorInfo`), `tensor_dtype`,
 `json_config` (the runner's effective configuration, reusable as
