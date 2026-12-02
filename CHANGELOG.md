@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Device buffers (bridge ABI 5)
+
+- **Inputs and outputs can stay on the GPU.** `InferInstance::alloc_buffer`
+  returns a `DeviceBuffer` (CUDA or pinned host memory) and `infer_buffers` /
+  `infer_buffers_async` run the model straight from and into such buffers.
+  `resolve_output_shapes` sizes output buffers, `copy_buffer` copies between
+  buffers (also across GPUs, peer-to-peer when possible), `wait` releases a
+  buffer request, and `import_cuda_buffer`, `cuda_ptr` and
+  `create_infer_instance_on_cuda` share memory, devices and streams with your
+  own CUDA code.
+- **OpenVINO supports device buffers too.** On the CPU, `Host` buffers are
+  bound to the model in place, at any offset, with no copies. On an Intel GPU,
+  `OpenCL` buffers (`cl_mem`) keep data on the GPU; `import_opencl_buffer`,
+  `opencl_handle` and `create_infer_instance_on_opencl` share memory and the
+  OpenCL context with your own code. `import_host_buffer` wraps caller-owned
+  host memory.
+- **The crate now requires bridge ABI 5.** A bridge built from an older header
+  is rejected with `BridgeAbiMismatch`. The new device-buffer symbols are
+  optional, so a bridge without them still loads.
+
 ## 0.4.0
 
 ### Performance

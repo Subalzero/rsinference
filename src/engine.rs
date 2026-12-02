@@ -11,8 +11,9 @@ use std::sync::Arc;
 use crate::dll::take_error;
 use crate::error::{DataResult, EngineError, EngineResult, InferError, InferResult};
 use crate::ffi::{
-    RSInferDataType, RSInferError, RSInferLLArray, RSInferTensor, RSInferTensorArray, RSInferUCharArray,
-    RSInferenceRunner,
+    RSInferDataType, RSInferError, RSInferExternalContext, RSInferLLArray, RSInferMemoryKind_RSInferMemory_Cuda,
+    RSInferMemoryKind_RSInferMemory_OpenCL,
+    RSInferTensor, RSInferTensorArray, RSInferUCharArray, RSInferenceRunner,
 };
 use crate::Bridge;
 use crate::types::*;
@@ -318,7 +319,7 @@ impl InferInstance {
 
     /// Converts a bridge-allocated tensor array to Rust and frees it. Handles the
     /// null-on-error and error-alongside-result cases of every array-returning call.
-    fn take_tensor_array(
+    pub(crate) fn take_tensor_array(
         &self,
         ptr: *mut RSInferTensorArray,
         err: &mut RSInferError,
@@ -377,10 +378,31 @@ impl InferInstance {
                 message: format!("{name} returned an error"),
             }));
         }
+        self.request_id(id, name)
+    }
+
+    /// Wraps an id the bridge just returned. A successful call never returns 0.
+    pub(crate) fn request_id(&self, id: u64, call: &str) -> InferResult<RequestId> {
         if id == 0 {
-            return Err(InferError::Backend { message: format!("{name} succeeded but returned no request id") });
+            return Err(InferError::Backend { message: format!("{call} succeeded but returned no request id") });
         }
         Ok(RequestId { id, runner: self.runner as usize })
+    }
+
+    /// Rejects an id that another instance returned.
+    pub(crate) fn check_request_id(&self, id: RequestId) -> InferResult<()> {
+        if id.runner != self.runner as usize {
+            return Err(InferError::Backend { message: format!("{id} was returned by a different InferInstance") });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn runner(&self) -> *mut RSInferenceRunner {
+        self.runner
+    }
+
+    pub(crate) fn bridge(&self) -> &Arc<Bridge> {
+        &self.bridge
     }
 
     /// Outputs of the [`infer`](Self::infer) or
@@ -398,9 +420,7 @@ impl InferInstance {
     /// Results that are never fetched stay in memory until the instance is
     /// dropped.
     pub fn get_results(&self, id: RequestId) -> InferResult<Vec<Tensor>> {
-        if id.runner != self.runner as usize {
-            return Err(InferError::Backend { message: format!("{id} was returned by a different InferInstance") });
-        }
+        self.check_request_id(id)?;
         let mut err = RSInferError::default();
         let ptr = unsafe { (self.bridge.runner_get_results)(self.runner, id.id, &mut err) };
         self.take_tensor_array(ptr, &mut err, "runner_get_results")
@@ -468,7 +488,67 @@ impl Engine {
     }
 
     pub fn create_infer_instance(&self, model_path: &PathBuf, json_config: Option<&str>) -> EngineResult<InferInstance> {
+        self.create(model_path, json_config, None)
+    }
 
+    /// Like [`create_infer_instance`](Self::create_infer_instance), but the
+    /// runner works on CUDA `device` and orders its work after `stream`, so it
+    /// shares them with your own CUDA code. Pass a null `stream` to let the
+    /// runner use its own streams. A `device_id` in `json_config` must match
+    /// `device`.
+    ///
+    /// # Safety
+    /// `stream` must be null or a valid `cudaStream_t` on `device`, and must
+    /// outlive the instance and every buffer it allocates.
+    pub unsafe fn create_infer_instance_on_cuda(
+        &self,
+        model_path: &PathBuf,
+        json_config: Option<&str>,
+        device: i32,
+        stream: *mut std::ffi::c_void,
+    ) -> EngineResult<InferInstance> {
+        let mut context = RSInferExternalContext {
+            struct_size: size_of::<RSInferExternalContext>(),
+            kind: RSInferMemoryKind_RSInferMemory_Cuda,
+            ..Default::default()
+        };
+        context.u.cuda.device = device;
+        context.u.cuda.stream = stream;
+        self.create(model_path, json_config, Some(&context))
+    }
+
+    /// Like [`create_infer_instance`](Self::create_infer_instance), but the
+    /// runner shares your OpenCL `cl_context` (and `cl_queue`, if not null), so
+    /// [`MemoryKind::OpenCL`](crate::MemoryKind::OpenCL) buffers move between it
+    /// and your own OpenCL code without copies. OpenVINO only; the device is
+    /// `"GPU"` unless `json_config` names another GPU.
+    ///
+    /// # Safety
+    /// `cl_context` must be a valid OpenCL context, `cl_queue` null or a queue
+    /// in it, and both must outlive the instance and every buffer it allocates.
+    pub unsafe fn create_infer_instance_on_opencl(
+        &self,
+        model_path: &PathBuf,
+        json_config: Option<&str>,
+        cl_context: *mut std::ffi::c_void,
+        cl_queue: *mut std::ffi::c_void,
+    ) -> EngineResult<InferInstance> {
+        let mut context = RSInferExternalContext {
+            struct_size: size_of::<RSInferExternalContext>(),
+            kind: RSInferMemoryKind_RSInferMemory_OpenCL,
+            ..Default::default()
+        };
+        context.u.opencl.cl_context = cl_context;
+        context.u.opencl.cl_queue = cl_queue;
+        self.create(model_path, json_config, Some(&context))
+    }
+
+    fn create(
+        &self,
+        model_path: &PathBuf,
+        json_config: Option<&str>,
+        context: Option<&RSInferExternalContext>,
+    ) -> EngineResult<InferInstance> {
         let metadata = std::fs::metadata(&model_path).map_err(|source| EngineError::Load {
             path: model_path.display().to_string(),
             source,
@@ -502,12 +582,15 @@ impl Engine {
             })?;
 
         let mut error = RSInferError::default();
-        let runner = unsafe {
-            (self.bridge.runner_create)(
-                model_c.as_ptr(),
-                config_c.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
-                &mut error,
-            )
+        let config_ptr = config_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let runner = match context {
+            None => unsafe { (self.bridge.runner_create)(model_c.as_ptr(), config_ptr, &mut error) },
+            Some(context) => {
+                let api = self.bridge.buffers.ok_or_else(|| EngineError::Engine {
+                    message: format!("the {} bridge does not accept an external context", self.engine_type),
+                })?;
+                unsafe { (api.runner_create_ex)(model_c.as_ptr(), config_ptr, context, &mut error) }
+            }
         };
 
         if runner.is_null() {

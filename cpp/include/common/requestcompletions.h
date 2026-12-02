@@ -81,6 +81,14 @@ namespace rsinfer
             return _entries.size();
         }
 
+        const Completion* peek(uint64_t id) const
+        {
+            const auto it = _entries.find(id);
+            if (it == _entries.end() || !it->second)
+                return nullptr;
+            return &*it->second;
+        }
+
     private:
         //! nullopt while the request is running.
         std::unordered_map<uint64_t, std::optional<Completion>> _entries;

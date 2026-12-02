@@ -322,11 +322,14 @@ if(BUILD_EXAMPLES AND TENSORRT_DIR)
         # TensorRTRunner is a private implementation detail and is not exported
         # from the DLL, so compile it into the sample directly.
         "${CMAKE_CURRENT_SOURCE_DIR}/src/tensorrt/tensorrtrunner.cpp"
+        # Device buffer storage, used by TensorRTRunner.
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/tensorrt/devicebuffer.cpp"
         ${TRT_SAMPLES_SOURCES}
     )
 
     target_include_directories(tensorrtfacedetecttest PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/public"
         "${CMAKE_CURRENT_SOURCE_DIR}/include/tensorrt"
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${TRT_SAMPLES_DIR}/common"
@@ -335,6 +338,9 @@ if(BUILD_EXAMPLES AND TENSORRT_DIR)
     )
 
     target_compile_definitions(tensorrtfacedetecttest PRIVATE
+        # devicebuffer.cpp defines the C buffer functions in this executable, so
+        # they must not be declared __declspec(dllimport) here (error C2491).
+        INFERTENSORRT_STATIC
         TRT_BUILD_ONNX_PARSER=1
         "INFERTENSORRT_DEFAULT_MODEL_PATH=\"${CMAKE_CURRENT_SOURCE_DIR}/../models/version-RFB-640.onnx\""
     )

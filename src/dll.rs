@@ -26,7 +26,7 @@
 //! and invalidates every function pointer it handed out.
 
 use libloading::Library;
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
 use crate::error::{EngineError, EngineResult, InferError, InferResult};
@@ -147,7 +147,7 @@ type FnIntarrayDestroy = unsafe extern "C" fn(array: *mut ffi::RSInferIntArray);
 type FnErrorCleanmsg = unsafe extern "C" fn(error: *mut ffi::RSInferError);
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
 
-const SUPPORTED_BRIDGE_ABI_VERSION: u32 = 4;
+const SUPPORTED_BRIDGE_ABI_VERSION: u32 = 5;
 
 type FnTensorCreate = unsafe extern "C" fn(
     name: *const c_char,
@@ -193,6 +193,137 @@ type FnRunnerGetJsonConfig = unsafe extern "C" fn(
 ) -> *mut c_char;
 type FnStringFree = unsafe extern "C" fn(string: *const c_char);
 
+// Device buffers (ABI 5).
+type FnRunnerCreateEx = unsafe extern "C" fn(
+    model_path: *const c_char,
+    json_config_str: *const c_char,
+    context: *const ffi::RSInferExternalContext,
+    error: *mut ffi::RSInferError,
+) -> *mut ffi::RSInferenceRunner;
+type FnRunnerGetMemoryCaps = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    alloc_kinds: *mut u32,
+    import_kinds: *mut u32,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnBufferAlloc = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    kind: ffi::RSInferMemoryKind,
+    bytes: usize,
+    error: *mut ffi::RSInferError,
+) -> *mut ffi::RSInferBuffer;
+type FnBufferImport = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    memory: *const ffi::RSInferExternalMemory,
+    error: *mut ffi::RSInferError,
+) -> *mut ffi::RSInferBuffer;
+type FnBufferDestroy = unsafe extern "C" fn(buffer: *mut ffi::RSInferBuffer);
+type FnBufferGetInfo = unsafe extern "C" fn(
+    buffer: *const ffi::RSInferBuffer,
+    info: *mut ffi::RSInferBufferInfo,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnBufferUpload = unsafe extern "C" fn(
+    buffer: *mut ffi::RSInferBuffer,
+    offset: usize,
+    host: *const c_void,
+    bytes: usize,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnBufferDownload = unsafe extern "C" fn(
+    buffer: *const ffi::RSInferBuffer,
+    offset: usize,
+    host: *mut c_void,
+    bytes: usize,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnBufferNativeHandle = unsafe extern "C" fn(
+    buffer: *mut ffi::RSInferBuffer,
+    out: *mut ffi::RSInferExternalMemory,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnRunnerResolveOutputShapes = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    inputs: *const *const ffi::RSInferBufferTensor,
+    n_inputs: usize,
+    error: *mut ffi::RSInferError,
+) -> *mut ffi::RSInferTensorArray;
+type FnRunnerInferBuffers = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    inputs: *const *const ffi::RSInferBufferTensor,
+    n_inputs: usize,
+    outputs: *const *const ffi::RSInferBufferTensor,
+    n_outputs: usize,
+    async_: c_int,
+    request_id: *mut u64,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnRunnerWait = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    request_id: u64,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnRunnerCopyBuffer = unsafe extern "C" fn(
+    runner: *mut ffi::RSInferenceRunner,
+    dst: *mut ffi::RSInferBuffer,
+    dst_offset: usize,
+    src: *const ffi::RSInferBuffer,
+    src_offset: usize,
+    bytes: usize,
+    async_: c_int,
+    request_id: *mut u64,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+type FnBufferCopyPath = unsafe extern "C" fn(
+    dst: *const ffi::RSInferBuffer,
+    src: *const ffi::RSInferBuffer,
+    is_peer: *mut c_int,
+    error: *mut ffi::RSInferError,
+) -> c_int;
+
+/// The device-buffer functions of ABI 5. A bridge exports either all of them or
+/// none (the OpenVINO bridge has none yet), so [`Bridge::buffers`] is `None`
+/// rather than failing the whole load.
+#[derive(Clone, Copy)]
+pub struct BufferApi {
+    pub runner_create_ex: FnRunnerCreateEx,
+    pub runner_get_memory_caps: FnRunnerGetMemoryCaps,
+    pub buffer_alloc: FnBufferAlloc,
+    pub buffer_import: FnBufferImport,
+    pub buffer_destroy: FnBufferDestroy,
+    pub buffer_get_info: FnBufferGetInfo,
+    pub buffer_upload: FnBufferUpload,
+    pub buffer_download: FnBufferDownload,
+    pub buffer_native_handle: FnBufferNativeHandle,
+    pub runner_resolve_output_shapes: FnRunnerResolveOutputShapes,
+    pub runner_infer_buffers: FnRunnerInferBuffers,
+    pub runner_wait: FnRunnerWait,
+    pub runner_copy_buffer: FnRunnerCopyBuffer,
+    pub buffer_copy_path: FnBufferCopyPath,
+}
+
+impl BufferApi {
+    /// Resolves every device-buffer symbol, or returns `None` if any is missing.
+    unsafe fn load(lib: &Library, path: &str) -> Option<Self> {
+        Some(Self {
+            runner_create_ex: lookup(lib, b"rs_inference_runner_create_ex", path).ok()?,
+            runner_get_memory_caps: lookup(lib, b"rs_inference_runner_get_memory_caps", path).ok()?,
+            buffer_alloc: lookup(lib, b"rs_inference_buffer_alloc", path).ok()?,
+            buffer_import: lookup(lib, b"rs_inference_buffer_import", path).ok()?,
+            buffer_destroy: lookup(lib, b"rs_inference_buffer_destroy", path).ok()?,
+            buffer_get_info: lookup(lib, b"rs_inference_buffer_get_info", path).ok()?,
+            buffer_upload: lookup(lib, b"rs_inference_buffer_upload", path).ok()?,
+            buffer_download: lookup(lib, b"rs_inference_buffer_download", path).ok()?,
+            buffer_native_handle: lookup(lib, b"rs_inference_buffer_native_handle", path).ok()?,
+            runner_resolve_output_shapes: lookup(lib, b"rs_inference_runner_resolve_output_shapes", path).ok()?,
+            runner_infer_buffers: lookup(lib, b"rs_inference_runner_infer_buffers", path).ok()?,
+            runner_wait: lookup(lib, b"rs_inference_runner_wait", path).ok()?,
+            runner_copy_buffer: lookup(lib, b"rs_inference_runner_copy_buffer", path).ok()?,
+            buffer_copy_path: lookup(lib, b"rs_inference_buffer_copy_path", path).ok()?,
+        })
+    }
+}
+
 /// Every exported symbol of the bridge, resolved once at load time.
 ///
 /// Calling a field is unsafe (`unsafe { (bridge.runner_infer)(...) }`): the
@@ -233,6 +364,9 @@ pub struct Bridge {
     pub runner_get_input_tensors_info: FnRunnerGetTensorsInfo,
     pub runner_get_output_tensors_info: FnRunnerGetTensorsInfo,
     pub runner_get_json_config: FnRunnerGetJsonConfig,
+
+    /// Device-buffer functions, or `None` if this bridge does not export them.
+    pub buffers: Option<BufferApi>,
 }
 
 /// Raw function pointers are not `Debug`, so this reports the loaded DLL only.
@@ -324,6 +458,7 @@ impl Bridge {
                     display,
                 )?,
                 runner_get_json_config: lookup(&lib, b"rs_inference_runner_get_json_config", display)?,
+                buffers: BufferApi::load(&lib, display),
                 path,
                 lib,
             })
@@ -439,6 +574,7 @@ mod tests {
     fn load_default_resolves_every_symbol() {
         let bridge = Bridge::load_default_backend().expect("bridge DLL should load");
         assert!(bridge.path.exists());
+        assert!(bridge.buffers.is_some(), "the TensorRT bridge exports every device-buffer function");
     }
 
     #[test]
