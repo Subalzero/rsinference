@@ -293,6 +293,57 @@ TEST(RunnerEntryPoints, NullRunnerIsRejected)
 }
 
 // ---------------------------------------------------------------------------
+// Device buffers: argument checks that need no GPU or model
+// ---------------------------------------------------------------------------
+
+TEST(DeviceBuffers, DestroyNullIsNoOp)
+{
+    rs_inference_buffer_destroy(nullptr);
+}
+
+TEST(DeviceBuffers, NullBufferIsRejected)
+{
+    RSInferError error{ 0 };
+    RSInferBufferInfo info{};
+    info.struct_size = sizeof(info);
+    EXPECT_EQ(rs_inference_buffer_get_info(nullptr, &info, &error), 1);
+    EXPECT_EQ(error.code, 1);
+    rs_infer_error_cleanmsg(&error);
+    error = { 0 };
+
+    unsigned char byte = 0;
+    EXPECT_EQ(rs_inference_buffer_upload(nullptr, 0, &byte, 1, &error), 1);
+    rs_infer_error_cleanmsg(&error);
+    error = { 0 };
+    EXPECT_EQ(rs_inference_buffer_download(nullptr, 0, &byte, 1, &error), 1);
+    rs_infer_error_cleanmsg(&error);
+}
+
+TEST(DeviceBuffers, NullRunnerIsRejectedAndRequestIdIsZeroed)
+{
+    RSInferError error{ 0 };
+    EXPECT_EQ(rs_inference_buffer_alloc(nullptr, RSInferMemory_Host, 16, &error), nullptr);
+    EXPECT_EQ(error.code, 1);
+    rs_infer_error_cleanmsg(&error);
+    error = { 0 };
+
+    uint64_t id = 12345;
+    EXPECT_EQ(rs_inference_runner_infer_buffers(nullptr, nullptr, 0, nullptr, 0, 0, &id, &error), 1);
+    EXPECT_EQ(id, 0u);
+    rs_infer_error_cleanmsg(&error);
+    error = { 0 };
+
+    id = 12345;
+    EXPECT_EQ(rs_inference_runner_copy_buffer(nullptr, nullptr, 0, nullptr, 0, 0, 0, &id, &error), 1);
+    EXPECT_EQ(id, 0u);
+    rs_infer_error_cleanmsg(&error);
+    error = { 0 };
+
+    EXPECT_EQ(rs_inference_runner_wait(nullptr, 1, &error), 1);
+    rs_infer_error_cleanmsg(&error);
+}
+
+// ---------------------------------------------------------------------------
 // Dynamic-loading verification: exercise GetProcAddress against the DLL,
 // confirming every BACKEND_EXPORT declared in rsinference.h resolves.
 // ---------------------------------------------------------------------------
@@ -339,6 +390,20 @@ TEST(DynamicLoad, AllHeaderExportsPresentInDll)
         "rs_inference_runner_get_input_tensors_info",
         "rs_inference_runner_get_output_tensors_info",
         "rs_inference_runner_get_json_config",
+        "rs_inference_runner_create_ex",
+        "rs_inference_runner_get_memory_caps",
+        "rs_inference_buffer_alloc",
+        "rs_inference_buffer_import",
+        "rs_inference_buffer_destroy",
+        "rs_inference_buffer_get_info",
+        "rs_inference_buffer_upload",
+        "rs_inference_buffer_download",
+        "rs_inference_buffer_native_handle",
+        "rs_inference_runner_resolve_output_shapes",
+        "rs_inference_runner_infer_buffers",
+        "rs_inference_runner_wait",
+        "rs_inference_runner_copy_buffer",
+        "rs_inference_buffer_copy_path",
     };
     constexpr int kCount = sizeof(expected) / sizeof(expected[0]);
 

@@ -186,7 +186,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`create_infer_instance` accepts an optional backend JSON configuration string.
+`create_infer_instance` accepts an optional backend JSON configuration string;
+see [docs/tensorrt-config.md](docs/tensorrt-config.md) and
+[docs/openvino-config.md](docs/openvino-config.md) for the keys each backend
+accepts.
 `InferInstance` also provides `inputs_info` and `outputs_info` (name, shape
 and dtype of every model input/output as `TensorInfo`), `tensor_dtype`,
 `json_config` (the runner's effective configuration, reusable as
@@ -207,12 +210,80 @@ let outputs_a = runner.get_results(first)?;
 ```
 
 Each id returns its own request's outputs exactly once, so one `InferInstance`
-can be shared between threads (it is `Send + Sync`; wrap it in an `Arc`) and
-every thread still gets its own results. Results that are never fetched stay in
-memory until the instance is dropped.
+can be shared between threads and every thread still gets its own results.
+Results that are never fetched stay in memory until the instance is dropped.
+
+An `InferInstance<'e>` (and every `DeviceBuffer<'e>` it allocates) borrows the
+`Engine` that created it, so the compiler guarantees the bridge library stays
+loaded while they live, and `Engine::unload` only compiles once they are gone.
+Share an instance between threads by reference inside `std::thread::scope`:
+
+```rust
+let runner = &runner;
+std::thread::scope(|s| {
+    for inputs in &batches {
+        s.spawn(move || -> rsinference::InferResult<_> {
+            let id = runner.infer(inputs)?;
+            runner.get_results(id)
+        });
+    }
+});
+```
+
+`std::thread::spawn` and `tokio::spawn` need `'static` values, so they cannot
+take an instance. For a long-running server, run the inference workers in a
+scope that lasts for the whole program and hand requests to them over a channel;
+the channel's sender is `'static` and can go anywhere, including async tasks.
 
 Tensor shapes use signed `i64` dimensions so dynamic or unresolved dimensions
 reported by a backend (such as `-1`) are preserved.
+
+### Device buffers
+
+`infer` copies inputs from host memory and outputs back to it. With device
+buffers the data stays where the backend works on it, so one model's output can
+feed the next without a round trip through the host. `memory_caps()` says which
+kinds an instance can allocate and import:
+
+| Backend | Allocate | Import |
+| --- | --- | --- |
+| TensorRT | `Host` (pinned), `Cuda` | `Cuda` |
+| OpenVINO on CPU | `Host` | `Host` |
+| OpenVINO on GPU | `Host`, `OpenCL` | `Host`, `OpenCL` |
+
+OpenVINO binds `Host` buffers at any offset; an `OpenCL` buffer can be bound to
+a model input or output only at offset 0, because a `cl_mem` has no offset of
+its own (uploads, downloads and copies accept any offset).
+
+```rust
+use rsinference::types::Dtype;
+use rsinference::{BufferTensor, MemoryKind};
+
+let mut input = runner.alloc_buffer(MemoryKind::Cuda, 3 * 480 * 640 * 4)?;
+input.upload(0, &image_bytes)?;
+let scores = runner.alloc_buffer(MemoryKind::Cuda, 17640 * 2 * 4)?;
+let boxes = runner.alloc_buffer(MemoryKind::Cuda, 17640 * 4 * 4)?;
+
+runner.infer_buffers(
+    &[BufferTensor::new("input", Dtype::F32, vec![1, 3, 480, 640], &input)],
+    &[
+        BufferTensor::new("scores", Dtype::F32, vec![1, 17640, 2], &scores),
+        BufferTensor::new("boxes", Dtype::F32, vec![1, 17640, 4], &boxes),
+    ],
+)?;
+let scores = scores.to_vec()?; // only when the host needs it
+```
+
+`resolve_output_shapes` tells you the output shapes for given input shapes, so
+output buffers can be sized first. `infer_buffers_async` and `copy_buffer_async`
+return a `RequestId` for `wait` (or `get_results`, for host copies). A
+`DeviceBuffer` frees its memory when dropped; dropping one that a queued request
+still uses is safe. `MemoryKind::Host` buffers are pinned host memory.
+`import_cuda_buffer`, `import_opencl_buffer` and `import_host_buffer` wrap memory
+you own; `cuda_ptr` and `opencl_handle` hand a buffer's memory to your own CUDA or
+OpenCL code. `create_infer_instance_on_cuda` runs a TensorRT model on your CUDA
+device and stream, and `create_infer_instance_on_opencl` an OpenVINO model on your
+OpenCL context and queue.
 
 ## Native library lookup
 
@@ -221,8 +292,10 @@ to the current executable, then asks the platform loader to resolve the bare
 library name (typically through `PATH`). You can also load a library by path
 with `Bridge::load(path)` or by name with `Bridge::load_backend(name)`.
 The public header `cpp/include/public/rsinference.h` is C-compatible and exports
-`rs_inference_abi_version()`. The Rust loader checks ABI version 4 before
-resolving the remaining bridge functions.
+`rs_inference_abi_version()`. The Rust loader checks ABI version 5 before
+resolving the remaining bridge functions. The device-buffer functions are
+optional: a bridge without them still loads, and `supports_buffers()` returns
+false.
 
 TensorRT's and OpenVINO's own DLLs/shared libraries must also be discoverable
 by the process.

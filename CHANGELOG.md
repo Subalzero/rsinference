@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- **Instances and buffers borrow their `Engine`.** `InferInstance<'e>` and
+  `DeviceBuffer<'e>` now hold a reference to the engine's bridge instead of an
+  `Arc`, so the compiler rejects using one after its engine is dropped, and
+  `Engine::unload` no longer fails at run time with live instances: it does not
+  compile. `Engine::instance_count` is removed. Share an instance between
+  threads by reference in `std::thread::scope` instead of an `Arc` with
+  `std::thread::spawn`.
+
+### Fixes
+
+- **A `RequestId` from a dropped instance is always rejected.** Ids used to be
+  matched to their instance by runner address, so a later instance whose runner
+  reused that address accepted them and could return its own request's outputs.
+  Each instance now has a process-unique serial that its ids carry.
+
+### Device buffers (bridge ABI 5)
+
+- **Inputs and outputs can stay on the GPU.** `InferInstance::alloc_buffer`
+  returns a `DeviceBuffer` (CUDA or pinned host memory) and `infer_buffers` /
+  `infer_buffers_async` run the model straight from and into such buffers.
+  `resolve_output_shapes` sizes output buffers, `copy_buffer` copies between
+  buffers (also across GPUs, peer-to-peer when possible), `wait` releases a
+  buffer request, and `import_cuda_buffer`, `cuda_ptr` and
+  `create_infer_instance_on_cuda` share memory, devices and streams with your
+  own CUDA code.
+- **OpenVINO supports device buffers too.** On the CPU, `Host` buffers are
+  bound to the model in place, at any offset, with no copies. On an Intel GPU,
+  `OpenCL` buffers (`cl_mem`) keep data on the GPU; `import_opencl_buffer`,
+  `opencl_handle` and `create_infer_instance_on_opencl` share memory and the
+  OpenCL context with your own code. `import_host_buffer` wraps caller-owned
+  host memory.
+- **The crate now requires bridge ABI 5.** A bridge built from an older header
+  is rejected with `BridgeAbiMismatch`. The new device-buffer symbols are
+  optional, so a bridge without them still loads.
+
 ## 0.4.0
 
 ### Performance

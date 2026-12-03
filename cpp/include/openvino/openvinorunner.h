@@ -3,6 +3,7 @@
 
 #include "common/requestcompletions.h"
 #include "common/tensor.h"
+#include "ovbuffer.h"
 
 #include <condition_variable>
 #include <cstdint>
@@ -52,7 +53,35 @@ namespace rsinfer
         // Any additional common, plugin-specific, or future compile property.
         // Explicit fields above override matching entries in this map.
         ov::AnyMap compileProperties;
+
+        //! A cl_context (and optionally a cl_command_queue) the caller owns, from
+        //! rs_inference_runner_create_ex. Borrowed, never released. Requires a GPU device.
+        void* externalClContext{ nullptr };
+        void* externalClQueue{ nullptr };
     };
+
+    //! Binds one model input or output to a region of a buffer. An empty name
+    //! matches the tensor at the binding's position.
+    struct OVBufferBinding
+    {
+        std::string_view name;
+        ov::Shape shape;
+        rsinfer::DataType dtype{ rsinfer::DataType::FP32 };
+        OVBufferRef buffer;
+        size_t offset{ 0 };
+    };
+
+    //! Where a buffer request left one output, for get() to read back.
+    struct OVBufferOutput
+    {
+        std::string name;
+        ov::Shape shape;
+        rsinfer::DataType dtype{ rsinfer::DataType::FP32 };
+        OVBufferRef buffer;
+        size_t offset{ 0 };
+        size_t bytes{ 0 };
+    };
+    using OVBufferOutputs = std::vector<OVBufferOutput>;
 
     //! Borrowed view of one input tensor. process() runs inference directly on
     //! `data`; process_async() copies it into the request's own buffer before
@@ -116,6 +145,34 @@ namespace rsinfer
         static std::vector<std::string> get_available_devices();
         static std::string get_device_name(const std::string& device);
 
+        // ------------------------------------------------------------------
+        // Device buffers
+        // ------------------------------------------------------------------
+
+        //! Masks of RSINFER_MEMORY_KIND_BIT for the kinds alloc_buffer and import_* accept.
+        void memory_caps(uint32_t& alloc_kinds, uint32_t& import_kinds) const;
+        OVBufferRef alloc_buffer(RSInferMemoryKind kind, size_t bytes);
+        OVBufferRef import_host(void* ptr, size_t bytes);
+        OVBufferRef import_opencl(void* cl_mem, void* cl_context, size_t bytes);
+
+        //! Output names, types and shapes for inputs of the given shapes. Only
+        //! name, shape and dtype of each binding are read.
+        std::vector<rsinfer::Tensor> resolve_output_shapes(std::span<const OVBufferBinding> inputs) const;
+
+        //! Runs inference from input buffers into output buffers. Returns the
+        //! request id, which wait() or get() releases, also when `async` is false.
+        uint64_t process_buffers(std::span<const OVBufferBinding> inputs, std::span<const OVBufferBinding> outputs, bool async);
+
+        //! Waits for request `id` and releases it; throws its error if it failed.
+        void wait(uint64_t id);
+
+        //! Copies between two buffers, after any request still writing either of
+        //! them. The copy is done when this returns; the id still has to be released.
+        uint64_t copy_buffer(const OVBufferRef& dst, size_t dst_offset, const OVBufferRef& src, size_t src_offset, size_t bytes);
+
+        //! GPU index of the device ("GPU.1" -> 1, "GPU" -> 0), or -1 for others.
+        int device_index() const { return _device_index; }
+
     private:
         // Process-wide Core, intentionally never destroyed. A static ov::Core
         // would be destroyed from DllMain(DLL_PROCESS_DETACH) under the loader
@@ -123,7 +180,10 @@ namespace rsinfer
         // joins their worker threads, which deadlocks on Windows.
         static ov::Core& core();
 
-        using Completions = RequestCompletions<std::vector<rsinfer::Tensor>>;
+        //! A copy has no outputs.
+        struct CopyDone {};
+        using RequestResult = std::variant<std::vector<rsinfer::Tensor>, OVBufferOutputs, CopyDone>;
+        using Completions = RequestCompletions<RequestResult>;
         using Completion = Completions::Completion;
 
         //! One infer request plus the input buffers it owns for async runs.
@@ -131,6 +191,16 @@ namespace rsinfer
         {
             OpenVINORunner* owner{ nullptr };
             ov::InferRequest request;
+            //! Used only for buffer requests, so their bindings never leak into a
+            //! host request's outputs. Created the first time it is needed.
+            ov::InferRequest buffer_request;
+            //! The request the last start_async ran on.
+            ov::InferRequest* running{ nullptr };
+            //! Buffer request: every buffer it uses, released when it finishes.
+            std::vector<OVBufferRef> held;
+            //! Buffer request: where its outputs went; its completion result.
+            OVBufferOutputs buffer_outputs;
+            bool buffer_mode{ false };
             //! Per model input; reused while the shape and type stay the same.
             std::vector<ov::Tensor> owned_inputs;
             //! Request id (ticket) of the running async request. The completion callback only
@@ -155,11 +225,26 @@ namespace rsinfer
         void bind_inputs(Slot& slot, std::span<const OpenVINOInputView> input_tensors, bool borrow);
         std::vector<rsinfer::Tensor> collect_outputs(Slot& slot) const;
         void on_async_complete(Slot& slot, std::exception_ptr error) noexcept;
+        //! Ends a buffer request's writes and drops its buffers.
+        void release_buffers(Slot& slot) noexcept;
+        //! Binds buffers to the slot's buffer request and records its outputs.
+        void bind_buffers(Slot& slot, std::span<const OVBufferBinding> inputs, std::span<const OVBufferBinding> outputs);
+        //! A buffer region as a tensor of `type` and `shape`, sharing its memory.
+        ov::Tensor buffer_view(const OVBufferBinding& binding, ov::element::Type type) const;
+        //! The port index of the input (or output) a binding names.
+        size_t port_index(std::string_view name, size_t position, bool input) const;
+        std::vector<rsinfer::Tensor> download_outputs(const OVBufferOutputs& outputs) const;
         static std::vector<OpenVINOInputView> views_of(const std::vector<rsinfer::Tensor>& tensors);
 
         OpenVINORunnerParams _params;
 
         ov::CompiledModel _compiled_model;
+        //! Kept only when an input is dynamic, for resolve_output_shapes.
+        std::shared_ptr<ov::Model> _model;
+        //! The GPU plugin's context, empty on other devices.
+        ov::RemoteContext _context;
+        void* _cl_context{ nullptr };
+        int _device_index{ -1 };
 
         std::vector<std::unique_ptr<Slot>> _slots;
         std::queue<Slot*> _idle_slots;

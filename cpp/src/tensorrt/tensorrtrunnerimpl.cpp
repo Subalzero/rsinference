@@ -1,6 +1,9 @@
 #include "rsinference.h"
 #include "tensorrtrunner.h"
 #include "common/datatypeconversion.h"
+#include "common/errorcodes.h"
+#include "cudautil.h"
+#include "devicebuffer.h"
 
 #include <fstream>
 #include <functional>
@@ -14,14 +17,6 @@
 #include <nlohmann/json.hpp>
 
 
-enum ErrorCodes
-{
-    ERROR_CODE_SUCCESS = 0,
-    ERROR_CODE_INVALID_ARGUMENTS = 1,
-    ERROR_CODE_CREATION_FAILED = 2,
-    ERROR_CODE_INFERENCE_FAILED = 3,
-    ERROR_CODE_UNKNOWN_BACKEND = 4
-};
 
 using json = nlohmann::json;
 
@@ -113,6 +108,22 @@ static std::string load_config(const std::string& json_config, rsinfer::RunnerPa
             static_cast<uint64_t>(j["n_contexts"].get<int64_t>()) > std::numeric_limits<uint32_t>::max())
             return "n_contexts must be an integer >= 1";
         params.nContexts = j["n_contexts"].get<uint32_t>();
+    }
+
+    if (j.contains("device_id"))
+    {
+        if (!j["device_id"].is_number_integer() || j["device_id"].get<int64_t>() < 0 ||
+            j["device_id"].get<int64_t>() > std::numeric_limits<int32_t>::max())
+            return "device_id must be an integer >= 0";
+        params.device = j["device_id"].get<int32_t>();
+    }
+
+    if (j.contains("cross_device_inputs"))
+    {
+        const auto& mode = j["cross_device_inputs"];
+        if (!mode.is_string() || (mode != "reject" && mode != "copy"))
+            return "cross_device_inputs must be \"reject\" or \"copy\"";
+        params.crossDeviceInputs = mode == "copy";
     }
 
     if (j.contains("timing_cache"))
@@ -403,6 +414,8 @@ static json config_to_json(const rsinfer::RunnerParams& params)
 {
     json j = json::object();
     j["n_contexts"] = params.nContexts;
+    j["device_id"] = params.device;
+    j["cross_device_inputs"] = params.crossDeviceInputs ? "copy" : "reject";
     if (!params.timingCacheFile.empty()) j["timing_cache"] = params.timingCacheFile;
     j["dla_core"] = params.dlaCore;
     j["int8"] = params.int8;
@@ -530,12 +543,6 @@ static json config_to_json(const rsinfer::RunnerParams& params)
     return j;
 }
 
-static void set_error(RSInferError* error, int code, const std::string& message)
-{
-    if (!error) return;
-    error->code = code;
-    error->message = strdup(message.c_str());
-}
 
 //! Converts tensors to a caller-owned RSInferTensorArray. Returns nullptr and sets
 //! `error` on allocation failure.
@@ -584,7 +591,8 @@ static RSInferTensorArray* make_tensor_array(const std::vector<rsinfer::Tensor>&
     return array;
 }
 
-RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char* json_config_str, RSInferError* error)
+static RSInferenceRunner* create_runner(const char* model_path, const char* json_config_str,
+    const RSInferExternalContext* context, RSInferError* error)
 {
     if (!model_path)
     {
@@ -608,6 +616,7 @@ RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char
         // means "use onnxFileName exactly as given", matching the C++ sample.
         params.dataDirs = { "" };
 
+        params.device = -1; // "not set": resolved below from the JSON, the context, or 0
         std::vector<ProfileEntry> entries;
         if (json_config_str && *json_config_str)
         {
@@ -621,6 +630,36 @@ RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char
                 }
                 return nullptr;
             }
+        }
+
+        if (context)
+        {
+            std::string msg;
+            if (!fits(context, context->u.cuda))
+                msg = "context->struct_size is too small";
+            else if (context->kind != RSInferMemory_Cuda)
+                msg = "a TensorRT runner accepts only a CUDA external context (kind "
+                    + std::to_string(static_cast<int>(context->kind)) + " given)";
+            else if (params.device >= 0 && params.device != context->u.cuda.device)
+                msg = "device_id in the JSON config does not match the external context's device";
+            if (!msg.empty())
+            {
+                set_error(error, ERROR_CODE_INVALID_ARGUMENTS, msg);
+                return nullptr;
+            }
+            params.device = context->u.cuda.device;
+            params.externalStream = static_cast<cudaStream_t>(context->u.cuda.stream);
+        }
+        if (params.device < 0)
+            params.device = 0;
+
+        int device_count = 0;
+        rsinfer::check_cuda(cudaGetDeviceCount(&device_count), "cudaGetDeviceCount");
+        if (params.device >= device_count)
+        {
+            set_error(error, ERROR_CODE_INVALID_ARGUMENTS, "device_id " + std::to_string(params.device)
+                + " does not exist; this machine has " + std::to_string(device_count) + " CUDA device(s)");
+            return nullptr;
         }
 
         runner = (RSInferenceRunner*)malloc(sizeof(RSInferenceRunner));
@@ -681,13 +720,27 @@ RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char
     }
 }
 
+RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char* json_config_str, RSInferError* error)
+{
+    return create_runner(model_path, json_config_str, nullptr, error);
+}
+
+RSInferenceRunner* rs_inference_runner_create_ex(const char* model_path, const char* json_config_str,
+    const RSInferExternalContext* context, RSInferError* error)
+{
+    return create_runner(model_path, json_config_str, context, error);
+}
+
 void rs_inference_runner_destroy(RSInferenceRunner* runner)
 {
+    rsinfer::drain_deferred_releases();
     if (runner)
     {
         if (runner->runner)
         {
             auto tensorrtrunner = static_cast<rsinfer::TensorRTRunner*>(runner->runner);
+            // Slots, streams and buffers are freed on the runner's own device.
+            rsinfer::DeviceGuard device_guard(tensorrtrunner->device());
             delete tensorrtrunner;
         }
         free(runner);
@@ -945,4 +998,131 @@ char* rs_inference_runner_get_json_config(RSInferenceRunner* runner, RSInferErro
         set_error(error, ERROR_CODE_INFERENCE_FAILED, std::string("Failed to get TensorRT JSON config: ") + e.what());
         return nullptr;
     }
+}
+
+// ----------------------------------------------------------------------------
+// Device buffers: entry points that take a runner
+// ----------------------------------------------------------------------------
+
+//! Converts the caller's tensor pointers into bindings. `need_buffer` is false for
+//! resolve_output_shapes, which reads only names, shapes and dtypes.
+static std::vector<rsinfer::BufferBinding> to_bindings(const RSInferBufferTensor* const* tensors, size_t count,
+    bool need_buffer)
+{
+    if (count && !tensors)
+        throw std::invalid_argument("tensor array is null");
+    std::vector<rsinfer::BufferBinding> bindings;
+    bindings.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const RSInferBufferTensor* tensor = tensors[i];
+        const std::string where = "tensor " + std::to_string(i);
+        if (!tensor || tensor->struct_size < sizeof(RSInferBufferTensor))
+            throw std::invalid_argument(where + " is null or its struct_size is too small");
+        if (!tensor->name)
+            throw std::invalid_argument(where + " has no name");
+        if (!tensor->buffer && need_buffer)
+            throw std::invalid_argument(where + " has no buffer");
+
+        rsinfer::BufferBinding binding;
+        binding.name = std::string_view(tensor->name, tensor->name_length);
+        binding.shape = rsinfer::make_dims(binding.name, tensor->shape, tensor->rank);
+        binding.dtype = rsinfer::from_public_data_type(tensor->dtype);
+        if (tensor->buffer)
+            binding.buffer = rsinfer::validate_buffer(tensor->buffer);
+        binding.offset = tensor->offset;
+        bindings.push_back(std::move(binding));
+    }
+    return bindings;
+}
+
+//! Wraps new storage in a caller-owned handle.
+static RSInferBuffer* make_handle(rsinfer::BufferRef storage)
+{
+    return new RSInferBuffer{ rsinfer::kBufferMagic, std::move(storage) };
+}
+
+int rs_inference_runner_get_memory_caps(RSInferenceRunner* runner, uint32_t* alloc_kinds, uint32_t* import_kinds,
+    RSInferError* error)
+{
+    return guarded_call(error, "Failed to get memory capabilities", ERROR_CODE_INFERENCE_FAILED, [&]
+    {
+        get_tensorrt_runner(runner);
+        if (!alloc_kinds || !import_kinds)
+            throw std::invalid_argument("alloc_kinds and import_kinds must not be null");
+        *alloc_kinds = RSINFER_MEMORY_KIND_BIT(RSInferMemory_Host) | RSINFER_MEMORY_KIND_BIT(RSInferMemory_Cuda);
+        *import_kinds = RSINFER_MEMORY_KIND_BIT(RSInferMemory_Cuda);
+    });
+}
+
+RSInferBuffer* rs_inference_buffer_alloc(RSInferenceRunner* runner, RSInferMemoryKind kind, size_t bytes,
+    RSInferError* error)
+{
+    return guarded_value(error, "Buffer allocation failed", ERROR_CODE_CREATION_FAILED, [&]
+    {
+        auto* tensorrtrunner = get_tensorrt_runner(runner);
+        if (kind == RSInferMemory_Host)
+            return make_handle(rsinfer::allocate_host(bytes));
+        if (kind == RSInferMemory_Cuda)
+            return make_handle(rsinfer::allocate_cuda(tensorrtrunner->device(), bytes));
+        throw std::invalid_argument("memory kind " + std::to_string(static_cast<int>(kind))
+            + " is not supported by the TensorRT bridge");
+    });
+}
+
+RSInferBuffer* rs_inference_buffer_import(RSInferenceRunner* runner, const RSInferExternalMemory* memory,
+    RSInferError* error)
+{
+    return guarded_value(error, "Buffer import failed", ERROR_CODE_CREATION_FAILED, [&]
+    {
+        auto* tensorrtrunner = get_tensorrt_runner(runner);
+        if (!memory || !fits(memory, memory->u.cuda))
+            throw std::invalid_argument("memory is null or its struct_size is too small");
+        if (memory->kind != RSInferMemory_Cuda)
+            throw std::invalid_argument("the TensorRT bridge imports only CUDA memory");
+        if (memory->u.cuda.device != tensorrtrunner->device())
+            throw std::invalid_argument("imported memory must be on the runner's device ("
+                + std::to_string(tensorrtrunner->device()) + ")");
+        return make_handle(rsinfer::import_cuda(memory->u.cuda.ptr, memory->u.cuda.device, memory->bytes));
+    });
+}
+
+RSInferTensorArray* rs_inference_runner_resolve_output_shapes(RSInferenceRunner* runner,
+    const RSInferBufferTensor* const* inputs, size_t n_inputs, RSInferError* error)
+{
+    return guarded_value(error, "Failed to resolve output shapes", ERROR_CODE_INFERENCE_FAILED, [&]
+    {
+        const auto shapes = get_tensorrt_runner(runner)->resolve_output_shapes(to_bindings(inputs, n_inputs, false));
+        return make_tensor_array(shapes, error);
+    });
+}
+
+int rs_inference_runner_infer_buffers(RSInferenceRunner* runner,
+    const RSInferBufferTensor* const* inputs, size_t n_inputs,
+    const RSInferBufferTensor* const* outputs, size_t n_outputs,
+    int async, uint64_t* request_id, RSInferError* error)
+{
+    return guarded_request(error, "Inference failed", request_id, [&]
+    {
+        return get_tensorrt_runner(runner)->process_buffers(to_bindings(inputs, n_inputs, true),
+            to_bindings(outputs, n_outputs, true), async != 0);
+    });
+}
+
+int rs_inference_runner_wait(RSInferenceRunner* runner, uint64_t request_id, RSInferError* error)
+{
+    return guarded_call(error, "Wait failed", ERROR_CODE_INFERENCE_FAILED, [&]
+    {
+        get_tensorrt_runner(runner)->wait(request_id);
+    });
+}
+
+int rs_inference_runner_copy_buffer(RSInferenceRunner* runner, RSInferBuffer* dst, size_t dst_offset,
+    const RSInferBuffer* src, size_t src_offset, size_t bytes, int async, uint64_t* request_id, RSInferError* error)
+{
+    return guarded_request(error, "Copy failed", request_id, [&]
+    {
+        return get_tensorrt_runner(runner)->copy_buffer(rsinfer::validate_buffer(dst), dst_offset,
+            rsinfer::validate_buffer(src), src_offset, bytes, async != 0);
+    });
 }

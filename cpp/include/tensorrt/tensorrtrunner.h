@@ -2,6 +2,7 @@
 
 #include "common/requestcompletions.h"
 #include "common/tensor.h"
+#include "devicebuffer.h"
 
 #include "argsParser.h"
 #include "buffers.h"
@@ -75,7 +76,57 @@ namespace rsinfer
             nvinfer1::Dims min, opt, max;
         };
         std::map<std::string, ProfileDims> profile;
+
+        //! CUDA device the runner, its slots and its Cuda buffers live on ("device_id").
+        int device{ 0 };
+        //! Caller's stream from rs_inference_runner_create_ex; borrowed, may be null.
+        //! Buffer requests wait for work already queued on it.
+        cudaStream_t externalStream{ nullptr };
+        //! "cross_device_inputs": "copy". Accept Cuda buffers on other devices.
+        bool crossDeviceInputs{ false };
     };
+
+    //! Copies a shape in from any integer type, so callers never alias it.
+    //! Throws std::invalid_argument for a rank above Dims::MAX_DIMS, or a null
+    //! shape with a non-zero rank. `name` is only used in the message.
+    template <class Dim>
+    nvinfer1::Dims make_dims(std::string_view name, const Dim* shape, size_t rank)
+    {
+        if (rank > static_cast<size_t>(nvinfer1::Dims::MAX_DIMS) || (rank && !shape))
+            throw std::invalid_argument("Tensor '" + std::string(name) + "' has an invalid shape (rank "
+                + std::to_string(rank) + ", at most " + std::to_string(nvinfer1::Dims::MAX_DIMS) + ")");
+        nvinfer1::Dims dims{};
+        dims.nbDims = static_cast<int32_t>(rank);
+        for (size_t d = 0; d < rank; ++d)
+            dims.d[d] = static_cast<int64_t>(shape[d]);
+        return dims;
+    }
+
+    //! A tensor stored in a region of a buffer: the inputs and outputs the
+    //! caller passes to a buffer request, and the outputs it hands back.
+    //! name, shape and dtype match TensorView, so templates take either.
+    struct BufferBinding
+    {
+        std::string_view name;
+        nvinfer1::Dims shape{};
+        rsinfer::DataType dtype{ rsinfer::DataType::FP32 };
+        BufferRef buffer;  //!< may be empty for resolve_output_shapes
+        size_t offset{ 0 };
+        size_t bytes{ 0 }; //!< set on the outputs a request hands back
+    };
+
+    //! Outputs of a finished buffer request, with their resolved shapes. Each
+    //! name points at the runner's own copy, and each reference keeps the
+    //! output memory alive until the request id is released.
+    using BufferOutputs = std::vector<BufferBinding>;
+
+    //! Result of a finished copy_buffer request.
+    struct CopyDone
+    {
+    };
+
+    //! What a finished request stores under its id.
+    using RequestResult = std::variant<std::vector<Tensor>, BufferOutputs, CopyDone>;
 
     //! Borrowed view of one input tensor. The runner reads `data` while the call
     //! that receives the view runs (it copies the bytes into pinned memory before
@@ -94,17 +145,7 @@ namespace rsinfer
         static TensorView make(std::string_view name, const Dim* shape, size_t rank, rsinfer::DataType dtype,
             std::span<const unsigned char> data)
         {
-            if (rank > static_cast<size_t>(nvinfer1::Dims::MAX_DIMS))
-                throw std::invalid_argument("Input tensor '" + std::string(name) + "' has more than "
-                    + std::to_string(nvinfer1::Dims::MAX_DIMS) + " dimensions");
-            TensorView view;
-            view.name = name;
-            view.shape.nbDims = static_cast<int32_t>(rank);
-            for (size_t d = 0; d < rank; ++d)
-                view.shape.d[d] = static_cast<int64_t>(shape[d]);
-            view.dtype = dtype;
-            view.data = data;
-            return view;
+            return { name, make_dims(name, shape, rank), dtype, data };
         }
     };
 
@@ -141,6 +182,26 @@ namespace rsinfer
         //! running. Each request's results are returned once. Throws
         //! std::invalid_argument for an id that is unknown or already fetched.
         void get(uint64_t id, std::vector<Tensor>& result);
+
+        //! Runs a request on buffers. Inputs are copied from, and outputs written
+        //! to, the given regions. Returns the request id, which wait() or get()
+        //! releases, also when `async` is false.
+        uint64_t process_buffers(std::span<const BufferBinding> inputs, std::span<const BufferBinding> outputs, bool async);
+
+        //! Waits for a buffer or copy request and releases its id. Throws
+        //! std::invalid_argument for a host request (use get) or an unknown id.
+        void wait(uint64_t id);
+
+        //! Output name, dtype and shape for these input shapes. Only name, shape
+        //! and dtype of each input are read. Value-dependent dimensions stay -1.
+        std::vector<Tensor> resolve_output_shapes(std::span<const BufferBinding> inputs);
+
+        //! Copies `bytes` from `src` into `dst`, which must be Host or on this
+        //! runner's device. Returns an id that wait() releases.
+        uint64_t copy_buffer(const BufferRef& dst, size_t dst_offset, const BufferRef& src, size_t src_offset,
+            size_t bytes, bool async);
+
+        int device() const { return _params.device; }
 
         std::vector<int> get_input_shape(uint32_t index) const;
         std::vector<int> get_output_shape(uint32_t index) const;
@@ -183,6 +244,12 @@ namespace rsinfer
             size_t capacity{ 0 }; //!< Bytes allocated in both buffers.
             size_t bytes{ 0 };    //!< Bytes used by the current request.
             nvinfer1::Dims shape{}; //!< Resolved shape of the current request.
+
+            //! Where copy-in reads from: `host` for host requests, the caller's
+            //! buffer for buffer requests.
+            const void* copy_src{ nullptr };
+            //! Where copy-out writes to, likewise.
+            void* copy_dst{ nullptr };
         };
 
         //! Everything one in-flight request needs: an execution context, its own
@@ -208,6 +275,14 @@ namespace rsinfer
             uint32_t transient_capture_failures{ 0 };
             //! Request id (completion ticket) of the async request running on this slot.
             uint64_t ticket{ 0 };
+
+            //! Buffers the request in flight uses. Released on an API thread, or
+            //! through defer_release from the stream callback.
+            BufferRefs held;
+            //! Outputs of the buffer request in flight; empty for host requests.
+            std::optional<BufferOutputs> buffer_outputs;
+            //! Records the caller's external stream so this slot can wait on it.
+            cudaEvent_t external_ready{ nullptr };
         };
 
         std::vector<IOTensor> _io;
@@ -219,11 +294,19 @@ namespace rsinfer
         std::mutex _idle_slots_mut;
         std::condition_variable _idle_slots_cond;
 
-        using Completions = RequestCompletions<std::vector<Tensor>>;
+        using Completions = RequestCompletions<RequestResult>;
         using Completion = Completions::Completion;
         Completions _completions; //!< Guarded by _completions_mut.
         std::mutex _completions_mut;
         std::condition_variable _completions_cond;
+
+                //! Shape-only context for resolve_output_shapes; never enqueued.
+        std::unique_ptr<nvinfer1::IExecutionContext> _shape_context;
+        std::mutex _shape_mut;
+
+        //! Stream for copy_buffer, so copies do not take an inference slot.
+        cudaStream_t _copy_stream{ nullptr };
+        std::mutex _copy_mut;
 
         //! Requests whose stream callback has not run yet; the destructor waits for them.
         int _inflight = 0;
@@ -246,6 +329,45 @@ namespace rsinfer
         CaptureResult capture_graph(Slot& slot);
         static void destroy_graph(Slot& slot) noexcept;
         std::vector<Tensor> collect_outputs(const Slot& slot) const;
+                //! The _io index of the input (or output) called `name`. Checks its data
+        //! type, and marks it in `seen` so a second binding of it is rejected.
+        size_t find_tensor(std::string_view name, rsinfer::DataType dtype, bool input, std::vector<bool>& seen) const;
+        //! Sets the input shapes on `context`. Returns the _io index of each input.
+        template <class Desc>
+        std::vector<size_t> set_input_shapes(nvinfer1::IExecutionContext& context, std::span<const Desc> inputs) const;
+        //! Sizes and binds the slot's buffers from the resolved shapes. Returns
+        //! true if any buffer moved (which invalidates the slot's CUDA graph).
+        bool size_buffers(Slot& slot);
+        //! The CUDA graph key: input shapes, copy addresses and the cross-device flag.
+        std::vector<int64_t> make_key(const Slot& slot, bool cross_device) const;
+        //! The steps every request shares: take a slot, set shapes, size buffers,
+        //! call `bind_copies` for the request's own memory, and launch.
+        template <class Desc, class BindCopies>
+        Slot* enqueue_with(std::span<const Desc> inputs, BindCopies&& bind_copies);
+        //! enqueue() for buffer requests; the outputs go to slot->buffer_outputs.
+        Slot* enqueue_buffers(std::span<const BufferBinding> inputs, std::span<const BufferBinding> outputs);
+        //! Reserves an id, enqueues, and finishes the slot now (sync) or from
+        //! the stream callback (async). Sync errors are thrown, not stored.
+        template <class Enqueue>
+        uint64_t run_on_slot(bool async, Enqueue&& enqueue);
+        //! The request's result. Returns the slot and parks its references; safe
+        //! on the callback thread.
+        Completion finish_slot(Slot& slot, cudaError_t status) noexcept;
+        //! Counts an in-flight request and registers `callback` on `stream`.
+        void add_callback(cudaStream_t stream, cudaStreamCallback_t callback, void* data);
+        void end_inflight() noexcept;
+        //! Waits for `id`, then takes it. `for_wait` selects which result kinds
+        //! are accepted; a wrong kind throws std::invalid_argument and stays stored.
+        Completion take_completion(uint64_t id, bool for_wait);
+        static std::vector<Tensor> download_outputs(const BufferOutputs& outputs);
+
+        struct CopyContext
+        {
+            TensorRTRunner* runner;
+            uint64_t ticket;
+            BufferRefs held;
+        };
+        static void CUDART_CB on_copy_complete(cudaStream_t stream, cudaError_t status, void* user_data);
         uint64_t reserve_ticket();
         void complete_ticket(uint64_t ticket, Completion completion) noexcept;
         void cancel_ticket(uint64_t ticket) noexcept;

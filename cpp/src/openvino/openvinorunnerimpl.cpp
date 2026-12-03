@@ -1,6 +1,7 @@
 #include "rsinference.h"
 #include "openvinorunner.h"
 #include "common/datatypeconversion.h"
+#include "common/errorcodes.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,23 +15,6 @@
 namespace
 {
     using json = nlohmann::json;
-
-    enum ErrorCode
-    {
-        ERROR_CODE_SUCCESS = 0,
-        ERROR_CODE_INVALID_ARGUMENTS = 1,
-        ERROR_CODE_CREATION_FAILED = 2,
-        ERROR_CODE_INFERENCE_FAILED = 3
-    };
-
-    void set_error(RSInferError* error, int code, const std::string& message)
-    {
-        if (!error) return;
-        error->code = code;
-        error->message = static_cast<char*>(std::malloc(message.size() + 1));
-        if (error->message)
-            std::memcpy(error->message, message.c_str(), message.size() + 1);
-    }
 
     rsinfer::OpenVINORunner* get_runner(RSInferenceRunner* runner)
     {
@@ -359,7 +343,8 @@ namespace
     }
 }
 
-RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char* json_config_str, RSInferError* error)
+static RSInferenceRunner* create_runner(const char* model_path, const char* json_config_str,
+    const RSInferExternalContext* context, RSInferError* error)
 {
     if (!model_path || !*model_path)
     {
@@ -371,6 +356,26 @@ RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char
     {
         rsinfer::OpenVINORunnerParams params;
         params.modelXmlPath = model_path;
+        if (context)
+        {
+            std::string msg;
+            if (!fits(context, context->u.opencl))
+                msg = "context->struct_size is too small";
+            else if (context->kind != RSInferMemory_OpenCL)
+                msg = "an OpenVINO runner accepts only an OpenCL external context (kind "
+                    + std::to_string(static_cast<int>(context->kind)) + " given)";
+            else if (!context->u.opencl.cl_context)
+                msg = "context->u.opencl.cl_context is null";
+            if (!msg.empty())
+            {
+                set_error(error, ERROR_CODE_INVALID_ARGUMENTS, msg);
+                return nullptr;
+            }
+            params.externalClContext = context->u.opencl.cl_context;
+            params.externalClQueue = context->u.opencl.cl_queue;
+            // An OpenCL context means the GPU, unless the JSON names a GPU itself.
+            params.device = "GPU";
+        }
         const std::string config_error = parse_config(json_config_str, params);
         if (!config_error.empty())
         {
@@ -389,11 +394,27 @@ RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char
         runner->backend = RSInferenceBackend_OpenVINO;
         return runner.release();
     }
+    catch (const std::invalid_argument& e)
+    {
+        set_error(error, ERROR_CODE_INVALID_ARGUMENTS, std::string("Failed to create OpenVINO runner: ") + e.what());
+        return nullptr;
+    }
     catch (const std::exception& e)
     {
         set_error(error, ERROR_CODE_CREATION_FAILED, std::string("Failed to create OpenVINO runner: ") + e.what());
         return nullptr;
     }
+}
+
+RSInferenceRunner* rs_inference_runner_create(const char* model_path, const char* json_config_str, RSInferError* error)
+{
+    return create_runner(model_path, json_config_str, nullptr, error);
+}
+
+RSInferenceRunner* rs_inference_runner_create_ex(const char* model_path, const char* json_config_str,
+    const RSInferExternalContext* context, RSInferError* error)
+{
+    return create_runner(model_path, json_config_str, context, error);
 }
 
 void rs_inference_runner_destroy(RSInferenceRunner* runner)
@@ -547,4 +568,143 @@ char* rs_inference_runner_get_json_config(RSInferenceRunner* runner, RSInferErro
         set_error(error, ERROR_CODE_INFERENCE_FAILED, std::string("Failed to get OpenVINO JSON config: ") + e.what());
         return nullptr;
     }
+}
+
+// ----------------------------------------------------------------------------
+// Device buffers: entry points that take a runner
+// ----------------------------------------------------------------------------
+
+//! Converts the caller's tensor pointers into bindings. `need_buffer` is false for
+//! resolve_output_shapes, which reads only names, shapes and dtypes.
+static std::vector<rsinfer::OVBufferBinding> to_bindings(const RSInferBufferTensor* const* tensors, size_t count,
+    bool need_buffer)
+{
+    if (count && !tensors)
+        throw std::invalid_argument("tensor array is null");
+    std::vector<rsinfer::OVBufferBinding> bindings;
+    bindings.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const RSInferBufferTensor* tensor = tensors[i];
+        const std::string where = "tensor " + std::to_string(i);
+        if (!tensor || tensor->struct_size < sizeof(RSInferBufferTensor))
+            throw std::invalid_argument(where + " is null or its struct_size is too small");
+        if (!tensor->name)
+            throw std::invalid_argument(where + " has no name");
+        if (!tensor->buffer && need_buffer)
+            throw std::invalid_argument(where + " has no buffer");
+        if (tensor->rank && !tensor->shape)
+            throw std::invalid_argument(where + " has a rank but no shape");
+
+        rsinfer::OVBufferBinding binding;
+        binding.name = std::string_view(tensor->name, tensor->name_length);
+        for (size_t d = 0; d < tensor->rank; ++d)
+        {
+            const long long dim = tensor->shape[d];
+            if (dim < 0)
+                throw std::invalid_argument(where + " (" + std::string(binding.name) + ") has a negative dimension");
+            binding.shape.push_back(static_cast<size_t>(dim));
+        }
+        binding.dtype = to_internal_type(tensor->dtype);
+        if (tensor->buffer)
+            binding.buffer = rsinfer::ov_validate_buffer(tensor->buffer);
+        binding.offset = tensor->offset;
+        bindings.push_back(std::move(binding));
+    }
+    return bindings;
+}
+
+//! Wraps new storage in a caller-owned handle.
+static RSInferBuffer* make_handle(rsinfer::OVBufferRef storage)
+{
+    return new RSInferBuffer{ rsinfer::kOVBufferMagic, std::move(storage) };
+}
+
+int rs_inference_runner_get_memory_caps(RSInferenceRunner* runner, uint32_t* alloc_kinds, uint32_t* import_kinds,
+    RSInferError* error)
+{
+    return guarded_call(error, "Failed to get memory capabilities", ERROR_CODE_INFERENCE_FAILED, [&]
+    {
+        auto* backend = get_runner(runner);
+        if (!alloc_kinds || !import_kinds)
+            throw std::invalid_argument("alloc_kinds and import_kinds must not be null");
+        backend->memory_caps(*alloc_kinds, *import_kinds);
+    });
+}
+
+RSInferBuffer* rs_inference_buffer_alloc(RSInferenceRunner* runner, RSInferMemoryKind kind, size_t bytes,
+    RSInferError* error)
+{
+    return guarded_value(error, "Buffer allocation failed", ERROR_CODE_CREATION_FAILED, [&]
+    {
+        return make_handle(get_runner(runner)->alloc_buffer(kind, bytes));
+    });
+}
+
+RSInferBuffer* rs_inference_buffer_import(RSInferenceRunner* runner, const RSInferExternalMemory* memory,
+    RSInferError* error)
+{
+    return guarded_value(error, "Buffer import failed", ERROR_CODE_CREATION_FAILED, [&]
+    {
+        auto* backend = get_runner(runner);
+        if (!memory || !fits(memory, memory->bytes))
+            throw std::invalid_argument("memory is null or its struct_size is too small");
+        if (memory->kind == RSInferMemory_Host)
+        {
+            if (!fits(memory, memory->u.host))
+                throw std::invalid_argument("memory->struct_size is too small");
+            return make_handle(backend->import_host(memory->u.host.ptr, memory->bytes));
+        }
+        if (memory->kind == RSInferMemory_OpenCL)
+        {
+            if (!fits(memory, memory->u.opencl))
+                throw std::invalid_argument("memory->struct_size is too small");
+            return make_handle(backend->import_opencl(memory->u.opencl.cl_mem, memory->u.opencl.cl_context, memory->bytes));
+        }
+        throw std::invalid_argument("the OpenVINO bridge imports only host and OpenCL memory (kind "
+            + std::to_string(static_cast<int>(memory->kind)) + " given)");
+    });
+}
+
+RSInferTensorArray* rs_inference_runner_resolve_output_shapes(RSInferenceRunner* runner,
+    const RSInferBufferTensor* const* inputs, size_t n_inputs, RSInferError* error)
+{
+    return guarded_value(error, "Failed to resolve output shapes", ERROR_CODE_INFERENCE_FAILED, [&]
+    {
+        const auto bindings = to_bindings(inputs, n_inputs, false);
+        const auto shapes = get_runner(runner)->resolve_output_shapes(bindings);
+        return make_output(shapes, error);
+    });
+}
+
+int rs_inference_runner_infer_buffers(RSInferenceRunner* runner,
+    const RSInferBufferTensor* const* inputs, size_t n_inputs,
+    const RSInferBufferTensor* const* outputs, size_t n_outputs,
+    int async, uint64_t* request_id, RSInferError* error)
+{
+    return guarded_request(error, "OpenVINO inference failed", request_id, [&]
+    {
+        const auto in = to_bindings(inputs, n_inputs, true);
+        const auto out = to_bindings(outputs, n_outputs, true);
+        return get_runner(runner)->process_buffers(in, out, async != 0);
+    });
+}
+
+int rs_inference_runner_wait(RSInferenceRunner* runner, uint64_t request_id, RSInferError* error)
+{
+    return guarded_call(error, "Wait failed", ERROR_CODE_INFERENCE_FAILED, [&]
+    {
+        get_runner(runner)->wait(request_id);
+    });
+}
+
+int rs_inference_runner_copy_buffer(RSInferenceRunner* runner, RSInferBuffer* dst, size_t dst_offset,
+    const RSInferBuffer* src, size_t src_offset, size_t bytes, int async, uint64_t* request_id, RSInferError* error)
+{
+    (void)async; // copies finish before returning either way
+    return guarded_request(error, "Copy failed", request_id, [&]
+    {
+        return get_runner(runner)->copy_buffer(rsinfer::ov_validate_buffer(dst), dst_offset,
+            rsinfer::ov_validate_buffer(src), src_offset, bytes);
+    });
 }
